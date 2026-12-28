@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/shawnyeager/omarchy-recall/main/ins
 
 Installs `omarchy-recall`, `omarchy-recall-open`, and `omarchy-recall-live` to `~/.local/bin`, enables the Quickshell overlay plugin in `~/.config/omarchy/plugins/shawn.recall`, binds `Super + Shift + R` in `~/.config/hypr/bindings.lua`, builds your local index, and live-reloads Omarchy plugins with no shell restart.
 
-> Pin a version with `--version v0.2.0`, build locally with `./install.sh --from-local`, or package with [`packaging/PKGBUILD`](packaging/PKGBUILD). Remove anytime with `./uninstall.sh`.
+> Pin a version with `--version v0.2.1`, build locally with `./install.sh --from-local`, or use the [Arch package](docs/CONTRIBUTING.md#arch-linux). Remove anytime with `./uninstall.sh`.
 
 ## Highlights
 

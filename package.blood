@@ -1,6 +1,6 @@
 Package {
     name: "recall"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "recall.main"
     caps: [.Fs, .Clock, .Env, .Stdio, .Scheduler]
     test_caps: [.Fs, .Clock, .Env, .Stdio, .Scheduler]

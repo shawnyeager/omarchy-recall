@@ -5,6 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/shawnyeager/omarchy-recall/main/install.sh | bash
 #   ./install.sh --version v0.2.0
 #   ./install.sh --from-local [--no-binding]
+#   omarchy-recall-setup [--no-binding]      # after installing the Arch package
 
 set -euo pipefail
 
@@ -13,10 +14,13 @@ PLUGIN_ID="shawn.recall"
 BIN_DIR="${HOME}/.local/bin"
 PLUGIN_DIR="${HOME}/.config/omarchy/plugins/${PLUGIN_ID}"
 BINDINGS_FILE="${HOME}/.config/hypr/bindings.lua"
+PKG_DIR="/usr/share/omarchy-recall"
 
 VERSION="latest"
 FROM_LOCAL=0
 ADD_BINDING=1
+PACKAGED=0
+[[ $(realpath -- "${BASH_SOURCE[0]:-.}") == "$PKG_DIR/install.sh" ]] && PACKAGED=1
 
 while (($#)); do
   case "$1" in
@@ -69,6 +73,7 @@ install_plugin_tree() {
   local src_plugin=$1
   local slot=$2
 
+  [[ -L $PLUGIN_DIR ]] && rm "$PLUGIN_DIR"   # left by the Arch package
   mkdir -p "$PLUGIN_DIR/i18n"
   cp -a "$src_plugin/i18n/." "$PLUGIN_DIR/i18n/"
 
@@ -90,7 +95,14 @@ install_plugin_tree() {
   done
 }
 
-if (( FROM_LOCAL )); then
+if (( PACKAGED )); then
+  # pacman owns the files; this user only needs links to them.
+  say "Linking the packaged binaries and plugin into your home..."
+  ln -sf /usr/bin/omarchy-recall{,-open,-live} "$BIN_DIR/"
+  mkdir -p "$(dirname "$PLUGIN_DIR")"
+  rm -rf "$PLUGIN_DIR"
+  ln -s "$PKG_DIR/plugin" "$PLUGIN_DIR"
+elif (( FROM_LOCAL )); then
   SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   BLOOD_BIN="${BLOOD:-$(command -v blood || true)}"
   [[ -n $BLOOD_BIN && -x $BLOOD_BIN ]] || die "Blood compiler not found. Set BLOOD=/path/to/blood and BLOOD_STD_STORE=/path/to/std-store."
@@ -148,7 +160,7 @@ SHELL_JSON="${HOME}/.config/omarchy/shell.json"
 
 if command -v omarchy >/dev/null 2>&1; then
   say "Validating and enabling Omarchy plugin..."
-  omarchy plugin validate "$PLUGIN_DIR"
+  omarchy plugin validate "$(realpath "$PLUGIN_DIR")"
   if command -v omarchy-shell >/dev/null 2>&1; then
     omarchy-shell -q shell rescanPlugins >/dev/null 2>&1 || true
   fi
@@ -191,7 +203,7 @@ if command -v omarchy-shell >/dev/null 2>&1; then
   omarchy-shell shell reloadPlugins >/dev/null 2>&1 || true
 fi
 
-if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+if (( ! PACKAGED )) && [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   warn "$BIN_DIR is not on your PATH. Add: export PATH=\"\$HOME/.local/bin:\$PATH\""
 fi
 

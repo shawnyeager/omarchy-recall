@@ -75,6 +75,7 @@ rm -f "$ROOT_DIR/recall"
 install -m 755 "$ROOT_DIR/omarchy-recall-open" "$STAGE_DIR/bin/omarchy-recall-open"
 install -m 755 "$ROOT_DIR/omarchy-recall-live" "$STAGE_DIR/bin/omarchy-recall-live"
 cp -a "$ROOT_DIR/plugin" "$STAGE_DIR/plugin"
+install -m 755 "$ROOT_DIR/install.sh" "$ROOT_DIR/uninstall.sh" "$STAGE_DIR/"
 install -m 644 "$ROOT_DIR/LICENSE" "$STAGE_DIR/LICENSE"
 install -m 644 "$ROOT_DIR/README.md" "$STAGE_DIR/README.md"
 

@@ -2,6 +2,12 @@
 
 All notable changes to Omarchy Recall are documented in this file.
 
+## [0.2.1] - 2026-12-28
+
+### Fixed
+- The Arch package now works. It installed files the overlay never looked for and did not enable the plugin; run `omarchy-recall-setup` once after installing it.
+- The Arch package verifies the release tarball's checksum.
+
 ## [0.2.0] - 2026-12-27
 
 A rewrite for size: the same app in about 40% less code, with fewer dependencies.

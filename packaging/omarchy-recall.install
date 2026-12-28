@@ -1,0 +1,7 @@
+post_install() {
+  echo "Run 'omarchy-recall-setup' as your user to enable Recall and bind Super + Shift + R."
+}
+
+post_upgrade() {
+  echo "Run 'omarchy restart shell' to load the new Recall overlay."
+}

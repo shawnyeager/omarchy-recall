@@ -1,28 +1,36 @@
 # Maintainer: Shawn Yeager <shawn@shawnyeager.com>
 pkgname=omarchy-recall-bin
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Sub-millisecond local search across Omarchy AI agents, files, and clipboard powered by Blood'
 arch=('x86_64')
 url='https://github.com/shawnyeager/omarchy-recall'
 license=('MIT')
-depends=('sqlite' 'python' 'wl-clipboard')
+depends=('bash' 'sqlite' 'python' 'wl-clipboard')
 optdepends=(
   'herdr: live CLI agent pane focus and terminal previews'
   'folio: open folders in Omarchy file manager'
 )
 provides=('omarchy-recall')
 conflicts=('omarchy-recall')
-source=("https://github.com/shawnyeager/omarchy-recall/releases/download/v${pkgver}/omarchy-recall-v${pkgver}-linux-x86_64.tar.gz")
-sha256sums=('SKIP')
+options=('!strip' '!debug')
+install=omarchy-recall.install
+_stage="omarchy-recall-v${pkgver}-linux-x86_64"
+source=("${url}/releases/download/v${pkgver}/${_stage}.tar.gz"
+        "SHA256SUMS-${pkgver}::${url}/releases/download/v${pkgver}/SHA256SUMS")
+sha256sums=('SKIP' 'SKIP') # checked against the release's SHA256SUMS in prepare()
+
+prepare() {
+  sha256sum -c "SHA256SUMS-${pkgver}"
+}
 
 package() {
-  local stage="${srcdir}/omarchy-recall-v${pkgver}-linux-x86_64"
-  install -Dm755 "${stage}/bin/omarchy-recall" "${pkgdir}/usr/bin/omarchy-recall"
-  install -Dm755 "${stage}/bin/omarchy-recall-open" "${pkgdir}/usr/bin/omarchy-recall-open"
-  install -Dm755 "${stage}/bin/omarchy-recall-live" "${pkgdir}/usr/bin/omarchy-recall-live"
-
-  install -dm755 "${pkgdir}/usr/share/omarchy-recall/plugin"
-  cp -a "${stage}/plugin/." "${pkgdir}/usr/share/omarchy-recall/plugin/"
-  install -Dm644 "${stage}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  cd "$_stage"
+  local share="${pkgdir}/usr/share/omarchy-recall"
+  install -Dm755 -t "${pkgdir}/usr/bin" bin/*
+  install -Dm755 -t "$share" install.sh uninstall.sh
+  cp -r plugin "$share/"
+  ln -s /usr/share/omarchy-recall/install.sh "${pkgdir}/usr/bin/omarchy-recall-setup"
+  ln -s /usr/share/omarchy-recall/uninstall.sh "${pkgdir}/usr/bin/omarchy-recall-remove"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

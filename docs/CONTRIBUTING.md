@@ -23,20 +23,25 @@ blood build --release --opt 3 --lto thin
 
 ```bash
 # 1. Check, lint, test, build, validate plugin manifest, and create dist/ tarball + SHA256SUMS
-./scripts/release.sh 0.2.0
+./scripts/release.sh 0.2.1
 
 # 2. Create annotated SemVer tag locally
-./scripts/release.sh 0.2.0 --tag
+./scripts/release.sh 0.2.1 --tag
 
 # 3. Push tag and publish GitHub Release with release notes extracted from CHANGELOG.md
-./scripts/release.sh 0.2.0 --publish
+./scripts/release.sh 0.2.1 --publish
 ```
 
 Set the new version in `package.blood`, `plugin/manifest.json`, and `packaging/PKGBUILD`, and add a `CHANGELOG.md` section first; the script stops if any of them disagree. [`validate.yml`](../.github/workflows/validate.yml) checks scripts, JSON, and the C bridge on every push to `main` and pull request.
 
-### Arch Linux / `omarchy-pkgs`
+### Arch Linux
 
-[`packaging/PKGBUILD`](../packaging/PKGBUILD) packages `omarchy-recall`, `omarchy-recall-open`, `omarchy-recall-live`, and the Quickshell plugin tree for Arch Linux / `makepkg -si`.
+```bash
+cd packaging && makepkg -si
+omarchy-recall-setup    # as your user: enables the plugin, adds the binding, builds the index
+```
+
+Each user runs `omarchy-recall-setup` once. After an upgrade, run `omarchy restart shell` to load the new overlay. Before `pacman -R omarchy-recall-bin`, run `omarchy-recall-remove`.
 
 ---
 

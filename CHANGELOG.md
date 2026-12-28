@@ -2,6 +2,28 @@
 
 All notable changes to Omarchy Recall are documented in this file.
 
+## [0.4.0] - 2026-12-28
+
+A keyboard-first UI/UX overhaul and modular overlay refactor.
+
+### Added
+- **Type-to-filter popovers (`Ctrl+P` / `Ctrl+K`)**: Start typing while Scopes or Actions is open to narrow items live with highlighted matches and instant `Enter` selection.
+- **Section jumping & quick-select**: Jump between result groups with `Ctrl+↑` / `Ctrl+↓`, move with `Alt+P` / `Alt+N` / `PgUp` / `PgDn` / `Home` / `End`, and select rows directly with `Alt+1`–`Alt+9`.
+- **Line-numbered code preview & match stepping (`Ctrl+G` / `F3`)**: File previews render with a line-number gutter, active-match line band, and `N / M ^G` match counter chip across both code and conversation threads, plus full keyboard scrolling (`Alt+↑/↓`, `Alt+J/K`, `Alt+PgUp/PgDn`, `Alt+Home/End`).
+- **Live directory previews**: Selecting a folder previews its contents cleanly in Quick Look.
+- **Built-in keyboard shortcuts sheet (`Ctrl+/` or `F1`)**: Accessible from the footer (`Help ^/`) with full keyboard dismissal (`Esc`).
+- **Full search-input caret editing**: In-place editing with `←`/`→`, word jumps (`Ctrl+←`/`Ctrl+→`), select all (`Ctrl+A`), delete word (`Ctrl+W` / `Ctrl+Backspace`), clear query (`Ctrl+U`), and copy selection (`Ctrl+C`).
+
+### Changed
+- Split `RecallCard.qml` into focused components (`RecallHeader`, `RecallListPane`, `RecallPreviewPane`, `RecallFooter`, `LiveBadge`, `ScrollIndicator`, `ShortcutsOverlay`).
+- Dynamically calibrated muted and subtle text opacities against each theme's luminance to preserve WCAG contrast across all dark, light, and high-contrast Omarchy themes (including `vantablack`).
+- Refreshed README demo and screenshots in Omarchy's Tokyo Night theme.
+
+### Fixed
+- Fixed split-pane right-to-left (RTL) layout mirroring where `RecallPreviewPane` could shift off-screen.
+- Prevented mid-word line breaks in wrapped code previews while preserving leading indentation.
+- Fixed opaque elevated popover surfaces on translucent and `#000000` themes.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

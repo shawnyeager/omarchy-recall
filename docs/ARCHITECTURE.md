@@ -2,7 +2,10 @@
 
 ```
 Super + Shift + R
-  └─ Quickshell Overlay (plugin/qml/RecallOverlay.qml + RecallCard.qml + MenuPopover.qml)
+  └─ Quickshell Overlay (plugin/qml/RecallOverlay.qml)
+       ├─ Modular UI: RecallCard → RecallHeader, RecallListPane, RecallPreviewPane,
+       │              RecallFooter, MenuPopover, ShortcutsOverlay, LiveBadge, Keycap,
+       │              KindIcon, ScrollIndicator + RecallModel.js
        ├─ Persistent stdio daemon: `omarchy-recall serve`  (mmap'd RCL1 index, µs JSONL responses)
        ├─ Message preview:         `omarchy-recall show`   (matched message + neighbors, re-read from the transcript)
        ├─ Live probe (parallel):   `omarchy-recall-live`   (Herdr + T3 SQLite + hc + Hyprland + catalog)
@@ -17,7 +20,7 @@ Recall plugs directly into Omarchy's shell, compositor, and launcher primitives:
 
 | Subsystem | Integration Point |
 |---|---|
-| **Overlay UI, theme & motion** | `qs.Ui` (`OverlayWindow`, `BorderSurface`, `FilterInput`, `Button`, `OpticalGlyph`, `PointerMoveGate`, `SizedImage`), `qs.Commons` (`Color.menu.*`, `Style.*`, `Border`, `Util.execArgv`) |
+| **Overlay UI, theme & motion** | `qs.Ui` (`OverlayWindow`, `BorderSurface`, `Button`, `OpticalGlyph`, `PointerMoveGate`, `SizedImage`), `qs.Commons` (`Color.menu.*`, `Style.*`, `Border`, `Border.texture("menu")`, `Util.execArgv`, `Util.luminance`) |
 | **Localization & RTL** | `Commons.Translations`, `Commons.I18n.formatNumber`, `Commons.I18n.rightToLeft` (switches live with Setup → Region → Language) |
 | **Installed agent catalog & icons** | Dynamic scan of `$OMARCHY_PATH/default/applications/omarchy-agent-*.desktop` and `$OMARCHY_PATH/shell/plugins/agents/assets/*.svg` |
 | **Live agent discovery & focus** | `herdr agent list` / `focus` / `read`, `hc ls --json` / `read`, `hyprctl clients -j`, and `hl.dsp.focus` |

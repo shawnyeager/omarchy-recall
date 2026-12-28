@@ -7,7 +7,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "RecallModel.js" as Model
 
-// State, processes and keyboard handling. RecallCard draws it.
+// State, process orchestration, preview fetching, and keyboard-first input routing.
 Item {
   id: root
 
@@ -28,15 +28,18 @@ Item {
 
   // Search server.
   property bool hasLoaded: false
+  property bool searchingSlow: false
   property bool serverError: false
   property int pendingQueries: 0
   property int staleResponses: 0      // answers still due to a session that was closed
   property string inFlightQuery: ""
   property string pendingAction: ""   // Enter pressed before its results arrived
 
-  // Re-indexing.
+  // Re-indexing & transient footer status.
   property bool indexing: false       // user-requested, so shown
   property bool awaitingReload: false
+  property bool announceReload: false
+  property string statusToast: ""
   property double lastAutoReindexMs: 0
   property string restoreTarget: ""   // row to reselect after the reload
 
@@ -48,31 +51,41 @@ Item {
   readonly property var agentById: Model.agentsById(agents)
   readonly property bool liveWaiting: liveItems.some(l => l.status === "waiting")
 
-  // Open menu ("scopes", "actions" or "") and its highlighted item, by id so updates cannot shift it.
+  // Open menu ("scopes", "actions" or ""), live type-to-filter text, and highlighted item id.
   property string menu: ""
+  property string menuFilter: ""
   property string menuItemId: ""
+  property bool shortcutsOpen: false
   readonly property var scopeItems: Model.scopeMenuItems(agents).map(
-    item => Object.assign(item, { label: nameOf(item.id) }))
+    item => Object.assign({}, item, { label: nameOf(item.id) }))
   readonly property var actionItems: actionsFor(currentHit)
-  readonly property var menuItems: menu === "scopes" ? scopeItems : menu === "actions" ? actionItems : []
+  readonly property var rawMenuItems: menu === "scopes" ? scopeItems : menu === "actions" ? actionItems : []
+  readonly property var menuItems: Model.filterMenuItems(rawMenuItems, menuFilter)
 
-  // Contents of the selected file or live terminal.
+  // Contents of the selected file, directory, session, clipboard entry, or live terminal.
   property string previewKey: ""
   property var previewCommand: []
   property string previewText: ""
-  property string previewStatus: ""   // "", loading, ready, binary, empty or unreadable
+  property string previewStatus: ""   // "", loading, ready, binary, empty, directory, or unreadable
   property bool previewTruncated: false
   property var fullText: null         // { messages, matched }: a session message or clip re-read in full
+  property int previewMatchIndex: 0
 
   readonly property var currentHit: displayRows[selectedIndex] ?? null
   readonly property bool currentIsImage: Model.isImage(currentHit)
   readonly property bool currentIsDir: currentHit?.proto === "dir"
   readonly property var previewMessages: fullText?.messages ?? [{ role: "", text: currentHit?.snippet ?? "" }]
   readonly property int previewMatched: fullText?.matched ?? 0
-  readonly property bool previewIsCode: previewStatus === "ready" || Model.isUrl(currentHit) || Model.isCommand(currentHit)
+  readonly property bool previewIsDirList: currentIsDir && previewStatus === "ready"
+  readonly property bool previewIsCode: (previewStatus === "ready" && !currentIsDir) || Model.isUrl(currentHit) || Model.isCommand(currentHit)
   readonly property string previewBody: previewStatus === "ready" ? previewText : (previewMessages[previewMatched]?.text ?? "")
   // Shown in place of a body: i18n key under "preview.", or "".
-  readonly property string previewNotice: currentIsDir ? "directory" : previewStatus === "ready" ? "" : previewStatus
+  readonly property string previewNotice: (currentIsDir && previewStatus !== "ready")
+    ? (previewStatus || "directory")
+    : previewStatus === "ready" ? "" : previewStatus
+  readonly property var previewMatchOffsets: filterText.trim() && !currentIsImage && !previewIsDirList
+    ? Model.matchOffsets(previewBody, filterText, 200) : []
+  readonly property int previewMatchCount: previewMatchOffsets.length
   readonly property string tabSuggestion: Model.tabSuggestion(filterText, activeKind, agents)
   readonly property var cycleScopes: Model.SCOPES.filter(s => s !== "live" || liveItems.length > 0)
   readonly property string nextScope: cycleScopes[(Math.max(0, cycleScopes.indexOf(activeKind)) + 1) % cycleScopes.length]
@@ -85,9 +98,38 @@ Item {
   }
 
   onMenuItemsChanged: {
-    if (menuItems.length && !menuItems.some(i => i.id === menuItemId)) menuItemId = menuItems[0].id
+    if (!menuItems.length) menuItemId = ""
+    else if (!menuItems.some(i => i.id === menuItemId)) menuItemId = menuItems[0].id
   }
-  onCurrentHitChanged: loadPreview()
+  onMenuFilterChanged: {
+    if (menuItems.length) menuItemId = menuItems[0].id
+    else menuItemId = ""
+  }
+  onCurrentHitChanged: {
+    previewMatchIndex = 0
+    loadPreview()
+  }
+  onFilterTextChanged: previewMatchIndex = 0
+  onPreviewBodyChanged: previewMatchIndex = 0
+
+  // Avoid flashing "Searching…" during sub-millisecond cold opens.
+  Timer {
+    id: slowSearchTimer
+    interval: 120
+    onTriggered: if (root.opened && !root.hasLoaded && !root.serverError) root.searchingSlow = true
+  }
+
+  Timer {
+    id: toastTimer
+    interval: 2600
+    onTriggered: root.statusToast = ""
+  }
+
+  function showToast(msg) {
+    statusToast = msg
+    if (msg) toastTimer.restart()
+    else toastTimer.stop()
+  }
 
   // ---- Display text -------------------------------------------------------
 
@@ -124,7 +166,17 @@ Item {
   function previewMeta(hit) {
     if (!hit) return ""
     if (hit.liveOnly) return hit.subtitle
-    if (hit.kind === "file") return shortPath(hit.path)
+    if (hit.proto === "dir") {
+      const items = previewIsDirList
+        ? i18n.tn("preview.items", Model.parseDirEntries(previewText, 60).total)
+            .arg(Commons.I18n.formatNumber(Model.parseDirEntries(previewText, 60).total))
+        : ""
+      return [shortPath(hit.path), items].filter(Boolean).join(" · ")
+    }
+    if (hit.kind === "file") {
+      const lang = Model.fileLanguage(hit.path)
+      return [shortPath(hit.path), lang, formatAge(hit.ts_sec, "Long")].filter(Boolean).join(" · ")
+    }
     const detail = hit.kind === "clip" ? formatChars(Model.clipLength(hit)) : shortPath(hit.cwd)
     return [detail, formatAge(hit.ts_sec, "Long")].filter(Boolean).join(" · ")
   }
@@ -139,6 +191,15 @@ Item {
     return { glyph: "󰏌", label: i18n.t("action." + name) }
   }
 
+  function canRunAction(action, hit) {
+    if (action === "reindex" || action === "fullReindex") return true
+    if (!hit) return false
+    if (action === "files") return hit.kind === "file"
+    if (action === "terminal") return !!hit.cwd && hit.proto !== "dir" && (hit.liveMachine || "local") === "local"
+    if (action === "copy") return !hit.liveOnly || !!(previewText || hit.snippet)
+    return true
+  }
+
   function actionsFor(hit) {
     const isPath = hit?.kind === "file"
     const items = []
@@ -148,7 +209,9 @@ Item {
       add("activate", primary.glyph, primary.label, "↵")
       if (!hit.liveOnly && (hit.proto !== "clip" || Model.isUrl(hit)))
         add("copy", "󰆏", i18n.t(isPath ? "action.copyPath" : hit.proto === "clip" ? "action.copy" : "action.copyMessage"), "⇧↵")
-      if (hit.cwd && hit.proto !== "dir" && (hit.liveMachine || "local") === "local")
+      else if (hit.liveOnly && (previewText || hit.snippet))
+        add("copy", "󰆏", i18n.t("action.copyOutput"), "⇧↵")
+      if (canRunAction("terminal", hit))
         add("terminal", "󰆍", i18n.t("action.terminal"), "⌃O")
       if (isPath) add("files", "󰉋", i18n.t("action.files"), "⌃F")
     }
@@ -159,36 +222,90 @@ Item {
   }
 
   function run(action) {
-    menu = ""
+    closeMenu()
     if (action === "reindex" || action === "fullReindex") {
       refreshLive()
       reindex(action === "fullReindex", true)
       return
     }
     const hit = currentHit
-    if (!hit || (action === "files" && hit.kind !== "file")) return
+    if (!canRunAction(action, hit)) return
     close()
     const jump = action === "activate" && hit.liveAction && hit.liveTargetId
-    Util.execArgv([openBin, jump ? hit.liveAction : action, hit.proto, jump ? hit.liveTargetId : hit.session_id,
-      hit.cwd, hit.path, hit.snippet])
+    const copyLive = action === "copy" && hit.liveOnly
+    Util.execArgv([
+      openBin,
+      jump ? hit.liveAction : action,
+      hit.proto,
+      jump ? hit.liveTargetId : hit.session_id,
+      hit.cwd,
+      copyLive ? "" : hit.path,
+      copyLive ? (previewText || hit.snippet) : hit.snippet
+    ])
+  }
+
+  function closeMenu() {
+    menu = ""
+    menuFilter = ""
   }
 
   function toggleMenu(name) {
-    menu = menu === name ? "" : name
-    if (menu) menuItemId = menuItems.some(i => i.id === activeKind) ? activeKind : menuItems[0].id
+    shortcutsOpen = false
+    if (menu === name) {
+      closeMenu()
+      return
+    }
+    menuFilter = ""
+    menu = name
+    if (name === "scopes") {
+      menuItemId = menuItems.some(i => i.id === activeKind) ? activeKind : (menuItems[0]?.id ?? "")
+    } else {
+      menuItemId = menuItems[0]?.id ?? ""
+    }
+  }
+
+  function toggleShortcuts() {
+    closeMenu()
+    shortcutsOpen = !shortcutsOpen
   }
 
   function moveMenu(delta) {
     const count = menuItems.length
-    menuItemId = menuItems[(menuItems.findIndex(i => i.id === menuItemId) + delta + count) % count].id
+    if (!count) return
+    const cur = menuItems.findIndex(i => i.id === menuItemId)
+    const next = cur < 0 ? (delta < 0 ? count - 1 : 0) : (cur + delta + count) % count
+    menuItemId = menuItems[next].id
+  }
+
+  function moveMenuClamped(delta) {
+    const count = menuItems.length
+    if (!count) return
+    const cur = Math.max(0, menuItems.findIndex(i => i.id === menuItemId))
+    menuItemId = menuItems[Math.max(0, Math.min(count - 1, cur + delta))].id
+  }
+
+  function selectMenuIndex(index) {
+    const count = menuItems.length
+    if (!count) return
+    menuItemId = menuItems[Math.max(0, Math.min(count - 1, index))].id
   }
 
   function chooseMenuItem(id) {
+    if (!id) return
     if (menu === "scopes") setKind(id)
     else run(id)
   }
 
+  function stepPreviewMatch(delta) {
+    if (previewMatchCount <= 1) return
+    previewMatchIndex = (previewMatchIndex + delta + previewMatchCount) % previewMatchCount
+  }
+
   // ---- Rows and selection -------------------------------------------------
+
+  function pageSize() {
+    return Math.max(1, Math.floor(card.listView.height / Math.max(1, card.rowHeight)) - 1)
+  }
 
   // Rebuilds the list, keeping the row with this target selected, or else the first.
   function showRows(target) {
@@ -210,7 +327,7 @@ Item {
     view.positionViewAtIndex(selectedIndex, ListView.Contain)
     // Bring a group's header into view along with its first row.
     if (displayRows[selectedIndex].section !== displayRows[selectedIndex - 1].section) {
-      const header = Math.max(Style.space(32), Style.font.bodySmall + Style.space(20))
+      const header = Math.max(Style.space(30), Style.font.bodySmall + Style.space(18))
       view.contentY = Math.max(view.originY, view.contentY - header)
     }
   }
@@ -229,16 +346,26 @@ Item {
 
   function stepSelection(delta) {
     const count = displayRows.length
+    if (!count) return
     moveSelection((selectedIndex + delta + count) % count)
+  }
+
+  function jumpSection(delta) {
+    const target = Model.nextSectionIndex(displayRows, selectedIndex, delta)
+    if (target >= 0) moveSelection(target)
   }
 
   // ---- Searching ----------------------------------------------------------
 
   function search(kind, text) {
-    menu = ""
+    closeMenu()
+    shortcutsOpen = false
     activeKind = kind
     filterText = text
-    if (card.searchInput.text !== text) card.searchInput.text = text
+    if (card.searchInput.text !== text) {
+      card.searchInput.text = text
+      card.searchInput.cursorPosition = text.length
+    }
     pendingAction = ""
     userMovedSelection = false
     card.pointerMoveGate.reset()
@@ -252,7 +379,7 @@ Item {
   }
 
   function setKind(kind) {
-    menu = ""
+    closeMenu()
     if (kind !== activeKind) search(kind, filterText)
   }
 
@@ -265,6 +392,7 @@ Item {
     if (!opened) return
     if (activeKind === "live") {
       hasLoaded = liveReady
+      searchingSlow = false
       serverError = false
       showRows()
     } else if (!serverProc.running) {
@@ -279,7 +407,9 @@ Item {
 
   function retryServer() {
     hasLoaded = false
+    searchingSlow = false
     serverError = false
+    slowSearchTimer.restart()
     serverProc.running = false
     serverProc.running = true
   }
@@ -290,6 +420,10 @@ Item {
     if (data?.reloaded) {
       endReindex()
       if (activeKind !== "live") sendQuery()
+      else if (announceReload) {
+        announceReload = false
+        showToast(i18n.t("status.refreshed").arg(Commons.I18n.formatNumber(totalDocs)))
+      }
       return
     }
     if (staleResponses > 0) {
@@ -306,8 +440,14 @@ Item {
     if (!opened || activeKind === "live" || pendingQueries > 0 || data.query.trim() !== inFlightQuery) return
 
     hasLoaded = true
+    searchingSlow = false
+    slowSearchTimer.stop()
     serverError = false
     totalDocs = data.total_docs
+    if (announceReload && !indexing && !awaitingReload) {
+      announceReload = false
+      showToast(i18n.t("status.refreshed").arg(Commons.I18n.formatNumber(totalDocs)))
+    }
     hits = data.hits
     if (!restoreTarget) card.pointerMoveGate.reset()
     showRows(restoreTarget)
@@ -319,6 +459,7 @@ Item {
   function reindex(full, visible) {
     if (reindexProc.running || awaitingReload) return
     indexing = visible
+    announceReload = visible
     reindexProc.command = [recallBin, "index", "--json"].concat(full ? ["--full"] : [])
     reindexProc.running = true
   }
@@ -340,7 +481,11 @@ Item {
       liveItems = data.items
       if (data.agents.length) agents = data.agents
     }
-    if (activeKind === "live") hasLoaded = true
+    if (activeKind === "live") {
+      hasLoaded = true
+      searchingSlow = false
+      slowSearchTimer.stop()
+    }
     // Until the user moves, stay on row 0 even as live rows arrive above the first results.
     if (opened) showRows(first ? "" : currentHit?.target)
   }
@@ -357,6 +502,9 @@ Item {
     } else if (hit?.liveSource === "hc" && hit.liveTargetId) {
       key = "hc:" + hit.liveTargetId
       command = [liveBin, "--read-hc", hit.liveTargetId]
+    } else if (hit?.proto === "dir" && hit.path) {
+      key = "dir:" + hit.path
+      command = ["sh", "-c", 'ls -1Ap --group-directories-first -- "$1" 2>/dev/null | head -n 81', "_", hit.path]
     } else if (hit?.proto === "file" && !Model.isImage(hit)) {
       key = hit.path
       command = ["head", "-c", "8193", "--", hit.path]
@@ -375,12 +523,18 @@ Item {
     previewTruncated = false
     fullText = null
     const isBinary = command[0] === "head" && Model.isBinaryPath(key)
-    previewStatus = isBinary ? "binary" : key && command[0] !== recallBin ? "loading" : ""
+    const isSilentUpgrade = command[0] === recallBin || key.startsWith("dir:")
+    previewStatus = isBinary ? "binary" : key && !isSilentUpgrade ? "loading" : ""
     if (key && !isBinary) previewDelay.restart()
     else previewDelay.stop()
   }
 
   function showPreview(output, failed) {
+    if (previewKey.startsWith("dir:")) {
+      previewText = output
+      previewStatus = failed ? "directory" : "ready"
+      return
+    }
     if (previewCommand[0] === liveBin) {
       previewText = output.trim()
       previewStatus = previewText ? "ready" : ""   // falls back to the snippet
@@ -437,8 +591,12 @@ Item {
     liveItems = []
     liveReady = false
     hasLoaded = false
+    searchingSlow = false
     serverError = false
     restoreTarget = ""
+    shortcutsOpen = false
+    statusToast = ""
+    slowSearchTimer.restart()
     refreshLive()
     opened = true
     search(kind, "")
@@ -455,7 +613,10 @@ Item {
 
   function close() {
     opened = false
-    menu = ""
+    closeMenu()
+    shortcutsOpen = false
+    slowSearchTimer.stop()
+    toastTimer.stop()
     previewDelay.stop()
     previewProc.key = ""
     previewProc.running = false
@@ -480,56 +641,136 @@ Item {
         Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_End, Qt.Key_PageUp,
         Qt.Key_PageDown].includes(key))) return false
 
-    if (handleShortcut(key, mods, isEnter)) return true
-    if (menu) {
-      if (key === Qt.Key_Escape) menu = ""
-      else if (key === Qt.Key_Up) moveMenu(-1)
-      else if (key === Qt.Key_Down) moveMenu(1)
-      else if (isEnter) chooseMenuItem(menuItemId)
+    // Keyboard shortcuts sheet toggle (Ctrl+/ or Ctrl+? or F1).
+    if (key === Qt.Key_F1 || ((mods === Qt.ControlModifier || mods === (Qt.ControlModifier | Qt.ShiftModifier))
+        && (key === Qt.Key_Slash || key === Qt.Key_Question))) {
+      toggleShortcuts()
+      return true
+    }
+    if (shortcutsOpen) {
+      if (key === Qt.Key_Escape) shortcutsOpen = false
       return true
     }
 
+    if (handleShortcut(key, mods, isEnter)) return true
+
+    // Type-to-filter & full keyboard navigation while Scope Picker or Actions menu is open.
+    if (menu) {
+      if (key === Qt.Key_Escape) {
+        if (menuFilter) menuFilter = ""
+        else closeMenu()
+      } else if (key === Qt.Key_Up || (mods === Qt.AltModifier && key === Qt.Key_P)
+          || key === Qt.Key_Backtab || (key === Qt.Key_Tab && (mods & Qt.ShiftModifier))) {
+        moveMenu(-1)
+      } else if (key === Qt.Key_Down || (mods === Qt.AltModifier && key === Qt.Key_N) || key === Qt.Key_Tab) {
+        moveMenu(1)
+      } else if (key === Qt.Key_PageUp) {
+        moveMenuClamped(-5)
+      } else if (key === Qt.Key_PageDown) {
+        moveMenuClamped(5)
+      } else if (key === Qt.Key_Home) {
+        selectMenuIndex(0)
+      } else if (key === Qt.Key_End) {
+        selectMenuIndex(menuItems.length - 1)
+      } else if (isEnter) {
+        if (menuItems.length && menuItemId) chooseMenuItem(menuItemId)
+      } else if (mods === Qt.ControlModifier && key === Qt.Key_U) {
+        menuFilter = ""
+      } else if (mods === Qt.ControlModifier && (key === Qt.Key_W || key === Qt.Key_Backspace)) {
+        menuFilter = Model.deleteWordBackward(menuFilter).text
+      } else if (key === Qt.Key_Backspace) {
+        menuFilter = menuFilter.slice(0, -1)
+      } else if (!(mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+          && event.text && event.text.length === 1
+          && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127) {
+        menuFilter = menuFilter + event.text
+      }
+      return true
+    }
+
+    // ---- Main overlay navigation & search editing -------------------------
     if (key === Qt.Key_Escape) {
       if (filterText) setFilter("")
       else if (activeKind !== "all") setKind("all")
       else close()
-    } else if (key === Qt.Key_Backspace && !filterText && activeKind !== "all") {
+    } else if (key === Qt.Key_Backspace && mods === Qt.NoModifier
+        && activeKind !== "all"
+        && (!filterText || (card.searchInput.cursorPosition === 0 && !card.searchInput.selectedText))) {
       setKind("all")
+    } else if (mods === Qt.ControlModifier && (key === Qt.Key_W || key === Qt.Key_Backspace)) {
+      if (!filterText && activeKind !== "all") {
+        setKind("all")
+      } else if (filterText) {
+        if (card.searchInput.selectedText) {
+          const start = card.searchInput.selectionStart
+          const end = card.searchInput.selectionEnd
+          setFilter(filterText.slice(0, start) + filterText.slice(end))
+          card.searchInput.cursorPosition = start
+        } else {
+          const res = Model.deleteWordBackward(filterText, card.searchInput.cursorPosition)
+          setFilter(res.text)
+          card.searchInput.cursorPosition = res.cursor
+        }
+      }
+    } else if (mods === Qt.ControlModifier && key === Qt.Key_U) {
+      if (filterText) setFilter("")
+      else if (activeKind !== "all") setKind("all")
     } else if (key === Qt.Key_Backtab || (key === Qt.Key_Tab && (mods & Qt.ShiftModifier))) {
       const scopes = cycleScopes
       setKind(scopes[(Math.max(0, scopes.indexOf(activeKind)) + scopes.length - 1) % scopes.length])
     } else if (key === Qt.Key_Tab) {
       acceptTabSuggestion()
-    } else if ((mods & Qt.AltModifier) && (key === Qt.Key_Down || key === Qt.Key_Up)) {
-      card.scrollPreview(key === Qt.Key_Down ? Style.space(120) : -Style.space(120))
-    } else if (Util.editsFilter(event, filterText)) {
-      setFilter(Util.editedFilter(event, filterText))
-    } else if (key === Qt.Key_Up) {
+    } else if (mods === Qt.ControlModifier && key === Qt.Key_Up) {
+      jumpSection(-1)
+    } else if (mods === Qt.ControlModifier && key === Qt.Key_Down) {
+      jumpSection(1)
+    } else if (mods === Qt.AltModifier && (key === Qt.Key_Down || key === Qt.Key_J)) {
+      card.scrollPreview(Style.space(120))
+    } else if (mods === Qt.AltModifier && (key === Qt.Key_Up || key === Qt.Key_K)) {
+      card.scrollPreview(-Style.space(120))
+    } else if (mods === Qt.AltModifier && (key === Qt.Key_PageDown || key === Qt.Key_D)) {
+      card.scrollPreviewPage(1)
+    } else if (mods === Qt.AltModifier && (key === Qt.Key_PageUp || key === Qt.Key_U)) {
+      card.scrollPreviewPage(-1)
+    } else if (mods === Qt.AltModifier && key === Qt.Key_Home) {
+      card.scrollPreviewEdge(false)
+    } else if (mods === Qt.AltModifier && key === Qt.Key_End) {
+      card.scrollPreviewEdge(true)
+    } else if (mods === Qt.AltModifier && key >= Qt.Key_1 && key <= Qt.Key_9) {
+      const idx = key - Qt.Key_1
+      if (idx < displayRows.length) moveSelection(idx)
+    } else if (key === Qt.Key_Up || (mods === Qt.AltModifier && key === Qt.Key_P)) {
       stepSelection(-1)
-    } else if (key === Qt.Key_Down) {
+    } else if (key === Qt.Key_Down || (mods === Qt.AltModifier && key === Qt.Key_N)) {
       stepSelection(1)
     } else if (key === Qt.Key_PageUp) {
-      moveSelection(selectedIndex - 6)
+      moveSelection(selectedIndex - pageSize())
     } else if (key === Qt.Key_PageDown) {
-      moveSelection(selectedIndex + 6)
-    } else if (key === Qt.Key_Home) {
+      moveSelection(selectedIndex + pageSize())
+    } else if (key === Qt.Key_Home && mods === Qt.NoModifier) {
       moveSelection(0)
-    } else if (key === Qt.Key_End) {
+    } else if (key === Qt.Key_End && mods === Qt.NoModifier) {
       moveSelection(displayRows.length - 1)
     } else if (isEnter) {
-      activate("activate")
+      if (serverError) retryServer()
+      else activate("activate")
     } else {
       return false
     }
     return true
   }
 
-  // Shortcuts that work the same with a menu open.
+  // Shortcuts that work consistently whether a popover is open or closed.
   function handleShortcut(key, mods, isEnter) {
     if (mods === Qt.ShiftModifier && isEnter) {
       activate("copy")
     } else if (mods === (Qt.ControlModifier | Qt.ShiftModifier) && key === Qt.Key_R) {
       run("fullReindex")
+    } else if ((mods === (Qt.ControlModifier | Qt.ShiftModifier) && key === Qt.Key_G)
+        || (mods === Qt.ShiftModifier && key === Qt.Key_F3)) {
+      stepPreviewMatch(-1)
+    } else if (mods === Qt.NoModifier && key === Qt.Key_F3) {
+      stepPreviewMatch(1)
     } else if (mods !== Qt.ControlModifier) {
       return false
     } else if (key >= Qt.Key_1 && key <= Qt.Key_5) {
@@ -538,9 +779,13 @@ Item {
       toggleMenu("scopes")
     } else if (key === Qt.Key_K) {
       toggleMenu("actions")
+    } else if (key === Qt.Key_G) {
+      stepPreviewMatch(1)
     } else if (key === Qt.Key_R) {
-      run("reindex")
+      if (serverError) retryServer()
+      else run("reindex")
     } else if (key === Qt.Key_C) {
+      if (!menu && card.searchInput.selectedText) return false
       run("copy")
     } else if (key === Qt.Key_O) {
       run("terminal")
@@ -577,7 +822,11 @@ Item {
       root.pendingQueries = 0
       root.staleResponses = 0
       root.pendingAction = ""
-      if (!root.hasLoaded && root.activeKind !== "live") root.serverError = true
+      if (!root.hasLoaded && root.activeKind !== "live") {
+        root.searchingSlow = false
+        slowSearchTimer.stop()
+        root.serverError = true
+      }
     }
   }
 
@@ -589,6 +838,7 @@ Item {
         root.restoreTarget = root.currentHit?.target ?? ""
         serverProc.write("RELOAD\n")
       } else if (code !== 0 && root.indexing) {
+        root.announceReload = false
         Util.notify("Recall", "Index refresh failed (exit " + code + ")", "low")
       }
     }

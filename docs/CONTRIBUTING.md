@@ -23,13 +23,13 @@ blood build --release --opt 3 --lto thin
 
 ```bash
 # 1. Check, lint, test, build, validate plugin manifest, and create dist/ tarball + SHA256SUMS
-./scripts/release.sh 0.3.0
+./scripts/release.sh 0.4.0
 
 # 2. Create annotated SemVer tag locally
-./scripts/release.sh 0.3.0 --tag
+./scripts/release.sh 0.4.0 --tag
 
 # 3. Push tag and publish GitHub Release with release notes extracted from CHANGELOG.md
-./scripts/release.sh 0.3.0 --publish
+./scripts/release.sh 0.4.0 --publish
 ```
 
 Set the new version in `package.blood`, `plugin/manifest.json`, and `packaging/PKGBUILD`, and add a `CHANGELOG.md` section first; the script stops if any of them disagree. [`validate.yml`](../.github/workflows/validate.yml) checks scripts, JSON, and the C bridge on every push to `main` and pull request.

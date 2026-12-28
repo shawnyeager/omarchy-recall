@@ -1,0 +1,487 @@
+/// 16-core parallel corpus discovery, incremental transcript caching, and zero-copy mmap ingestion.
+namespace recall
+
+pub struct ScanJob {
+    pub kind: u8
+    pub agent_id: str
+    pub agent_label: str
+    pub path: str
+    pub mtime_ns: i64
+    pub size: u64
+}
+
+pub struct ScanResult {
+    pub docs: Vec<DocRecord>
+    pub scanned_bytes: u64
+    pub cache_hits: u32
+    pub cache_misses: u32
+}
+
+priv struct SourceSpec {
+    dir: str
+    suffix: str
+    must_contain: str
+    max_depth: u64
+    kind: u8
+    agent_id: str
+    agent_label: str
+}
+
+priv struct MissBatch {
+    cached: CachedFile
+    scanned_bytes: u64
+    cacheable: bool
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == "target" || name == ".toolchain"
+        || name == ".cache" || name == "build" || name == "dist" || name == "pkg"
+        || name == ".venv" || name == "venv" || name == "__pycache__" || name == ".blood"
+        || name == ".cargo" || name == "vendor" || name == ".next" || name == ".turbo"
+        || name == "chromium" || name == "google-chrome" || name == "google-chrome-beta"
+        || name == "BraveSoftware" || name == "vivaldi" || name == "mozilla" || name == "zen"
+        || name == "Code" || name == "Electron" || name == "Cursor" || name == "Windsurf"
+        || name == "Antigravity" || name == "T3 Code" || name == "t3-code"
+        || name == "Slack" || name == "discord" || name == "vesktop" || name == "Signal"
+        || name == "1Password" || name == "obsidian" || name == "spotify" || name == "Notion"
+        || name == "Linear" || name == "Element" || name == "Beeper" || name == "TelegramDesktop"
+        || name == "Cache" || name == "CachedData" || name == "Code Cache" || name == "GPUCache"
+        || name == "DawnGraphiteCache" || name == "DawnWebGPUCache" || name == "IndexedDB"
+        || name == "Local Storage" || name == "Service Worker" || name == "blob_storage"
+        || name == "Session Storage" || name == "WebStorage" || name == "Crashpad"
+        || name == "Partitions" || name == "logs"
+}
+
+priv fn stat_mtime_sec(path: str) -> i64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.modified.ns / 1_000_000_000i64
+        .Err(_) => 0i64
+    }
+}
+
+/// Recursively collect files matching `suffix` (e.g. `".jsonl"` or `"transcript.jsonl"`).
+priv fn collect_matching_files(
+    dir: str,
+    suffix: str,
+    must_contain: str,
+    max_depth: u64,
+    kind: u8,
+    agent_id: str,
+    agent_label: str,
+    mut jobs: Vec<ScanJob>,
+) needs { std.sys.Fs } {
+    if max_depth == 0u64 { return }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        if e.kind == std.sys.FileKind.Dir {
+            // Skip sidecar subagent directories and noisy non-transcript subtrees.
+            if kind == KIND_CLAUDE && e.name == "subagents" { continue }
+            if kind == KIND_GROK && e.name.contains("subagent-") { continue }
+            if kind == KIND_CURSOR && (e.name == "node_modules" || e.name == "mcps" || e.name == "canvases") { continue }
+            if kind == KIND_AGY && dir.ends_with("/.system_generated") && e.name != "logs" { continue }
+            let full = "${dir}/${e.name}"
+            collect_matching_files(full, suffix, must_contain, max_depth - 1u64, kind, agent_id, agent_label, mut jobs)
+        } else if e.kind == std.sys.FileKind.File && e.name.ends_with(suffix) {
+            let full = "${dir}/${e.name}"
+            if must_contain.len() > 0u64 && !full.contains(must_contain) { continue }
+            let .Ok(st) = try std.sys.Fs.stat(full) else { continue }
+            jobs.push(ScanJob {
+                kind
+                agent_id: agent_id.clone()
+                agent_label: agent_label.clone()
+                path: move full
+                mtime_ns: st.modified.ns
+                size: st.len
+            })
+        }
+    }
+}
+
+/// Auto-discover transcript & clipboard files across ALL Omarchy-supported AI agent harnesses
+/// (zero manual configuration: respects Omarchy env overrides and silently skips uninstalled harnesses).
+priv fn discover_transcript_jobs(home: str) -> Vec<ScanJob> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let claude_home = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "${home}/.claude"
+    let codex_home = std.sys.Env.var("CODEX_HOME") ?? "${home}/.codex"
+    let grok_home = std.sys.Env.var("GROK_HOME") ?? "${home}/.grok"
+    let pi_dir = std.sys.Env.var("PI_CODING_AGENT_DIR") ?? "${home}/.pi/agent"
+    let dsh_home = std.sys.Env.var("DSH_HOME") ?? "${home}/.dsh"
+
+    let specs: Vec<SourceSpec> = [
+        SourceSpec { dir: "${claude_home}/projects", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_CLAUDE, agent_id: "claude", agent_label: "Claude Code" },
+        SourceSpec { dir: "${codex_home}/sessions", suffix: ".jsonl", must_contain: "", max_depth: 6u64, kind: KIND_CODEX, agent_id: "codex", agent_label: "Codex" },
+        SourceSpec { dir: "${codex_home}/archived_sessions", suffix: ".jsonl", must_contain: "", max_depth: 3u64, kind: KIND_CODEX, agent_id: "codex", agent_label: "Codex" },
+        SourceSpec { dir: "${home}/.t3/userdata/providers/antigravity", suffix: "transcript.jsonl", must_contain: "", max_depth: 9u64, kind: KIND_AGY, agent_id: "agy", agent_label: "Antigravity" },
+        SourceSpec { dir: "${home}/.gemini/antigravity/brain", suffix: "transcript.jsonl", must_contain: "", max_depth: 5u64, kind: KIND_AGY, agent_id: "agy", agent_label: "Antigravity" },
+        SourceSpec { dir: "${home}/.gemini/antigravity-cli/brain", suffix: "transcript.jsonl", must_contain: "", max_depth: 5u64, kind: KIND_AGY, agent_id: "agy", agent_label: "Antigravity" },
+        SourceSpec { dir: "${grok_home}/sessions", suffix: "chat_history.jsonl", must_contain: "", max_depth: 3u64, kind: KIND_GROK, agent_id: "grok", agent_label: "Grok" },
+        SourceSpec { dir: "${home}/.cursor/projects", suffix: ".jsonl", must_contain: "/agent-transcripts/", max_depth: 5u64, kind: KIND_CURSOR, agent_id: "cursor", agent_label: "Cursor" },
+        SourceSpec { dir: "${pi_dir}/sessions", suffix: ".jsonl", must_contain: "", max_depth: 5u64, kind: KIND_OTHER_AGENT, agent_id: "pi", agent_label: "Pi" },
+        SourceSpec { dir: "${home}/.omp/agent/sessions", suffix: ".jsonl", must_contain: "", max_depth: 5u64, kind: KIND_OTHER_AGENT, agent_id: "omp", agent_label: "Oh-My-Pi" },
+        SourceSpec { dir: "${home}/.copilot/session-state", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "copilot", agent_label: "Copilot" },
+        SourceSpec { dir: "${home}/.copilot/sessions", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "copilot", agent_label: "Copilot" },
+        SourceSpec { dir: "${home}/.qwen/projects", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "qwen", agent_label: "Qwen" },
+        SourceSpec { dir: "${home}/.qwen/sessions", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "qwen", agent_label: "Qwen" },
+        SourceSpec { dir: "${home}/.kimi-code/sessions", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "kimi", agent_label: "Kimi" },
+        SourceSpec { dir: "${home}/.config/kilo/sessions", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "kilo", agent_label: "Kilo" },
+        SourceSpec { dir: "${home}/.config/devin/sessions", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "devin", agent_label: "Devin" },
+        SourceSpec { dir: "${home}/.local/share/devin/sessions", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "devin", agent_label: "Devin" },
+        SourceSpec { dir: "${home}/.hermes/sessions", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "hermes", agent_label: "Hermes" },
+        SourceSpec { dir: "${home}/.muse/sessions", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "muse", agent_label: "Muse" },
+        SourceSpec { dir: "${dsh_home}/sessions", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "dsh", agent_label: "DeepSeek" },
+        SourceSpec { dir: "${home}/.local/share/mcode/v2/sessions", suffix: ".jsonl", must_contain: "", max_depth: 4u64, kind: KIND_OTHER_AGENT, agent_id: "mcode", agent_label: "MiniMax" },
+    ]
+    if std.sys.Env.var("PI_CODING_AGENT_SESSION_DIR") is .Some(pi_sess) {
+        if pi_sess.len() > 0u64 {
+            specs.push(SourceSpec { dir: move pi_sess, suffix: ".jsonl", must_contain: "", max_depth: 5u64, kind: KIND_OTHER_AGENT, agent_id: "pi", agent_label: "Pi" })
+        }
+    }
+
+    let job_batches = std.tasks.par_map_dynamic(specs.view_of(), 1u64) { spec =>
+        let local = Vec.new<ScanJob>()
+        collect_matching_files(spec.dir, spec.suffix, spec.must_contain, spec.max_depth, spec.kind, spec.agent_id, spec.agent_label, mut local)
+        local
+    }
+
+    let total = 2u64
+    for b in job_batches { total += b.len() }
+    let jobs = Vec.with_capacity<ScanJob>(total)
+    for b in move job_batches {
+        jobs.append_move(move b)
+    }
+
+    let codex_hist = "${codex_home}/history.jsonl"
+    if (try std.sys.Fs.stat(codex_hist)) is .Ok(st) {
+        jobs.push(ScanJob { kind: KIND_CODEX, agent_id: "codex", agent_label: "Codex", path: move codex_hist, mtime_ns: st.modified.ns, size: st.len })
+    }
+
+    let clip_path = "${home}/.local/state/omarchy/clipboard-history.json"
+    if (try std.sys.Fs.stat(clip_path)) is .Ok(st) {
+        jobs.push(ScanJob { kind: KIND_CLIP, agent_id: "clip", agent_label: "Clipboard", path: move clip_path, mtime_ns: st.modified.ns, size: st.len })
+    }
+
+    // OpenCode & Kilo SQLite databases (`opencode.db`, legacy `opencode-v2.db`, `kilo.db`),
+    // folding `-wal` mtime/size so active WAL writes invalidate the transcript cache immediately.
+    let xdg_data = std.sys.Env.var("XDG_DATA_HOME") ?? "${home}/.local/share"
+    let db_specs: Vec<(str, str, str)> = [
+        ("${xdg_data}/opencode/opencode.db", "opencode", "OpenCode"),
+        ("${xdg_data}/opencode/opencode-v2.db", "opencode", "OpenCode"),
+        ("${xdg_data}/kilo/kilo.db", "kilo", "Kilo"),
+    ]
+    for (db_path, aid, alabel) in db_specs {
+        if (try std.sys.Fs.stat(db_path)) is .Ok(st) {
+            let eff_mtime = st.modified.ns
+            let eff_size = st.len
+            let wal_path = "${db_path}-wal"
+            if (try std.sys.Fs.stat(wal_path)) is .Ok(wst) {
+                if wst.modified.ns > eff_mtime { eff_mtime = wst.modified.ns }
+                eff_size += wst.len
+            }
+            jobs.push(ScanJob {
+                kind: KIND_OTHER_AGENT
+                agent_id: aid.clone()
+                agent_label: alabel.clone()
+                path: db_path.clone()
+                mtime_ns: eff_mtime
+                size: eff_size
+            })
+        }
+    }
+
+    jobs
+}
+
+/// Recursively walk a user directory into `DocRecord` file entries (leaving `body: ""`).
+priv fn walk_user_files(
+    dir: str,
+    home: str,
+    max_depth: u64,
+    stat_files: bool,
+    skip_hypr_omarchy: bool,
+    mut out: Vec<DocRecord>,
+    max_files: u64,
+) needs { std.sys.Fs } {
+    if max_depth == 0u64 || out.len() >= max_files { return }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    let parent_short = shorten_home(dir, home)
+    for e in entries {
+        if out.len() >= max_files { break }
+        if e.name == "." || e.name == ".." { continue }
+        if e.kind == std.sys.FileKind.Dir {
+            if should_skip_dir(e.name) { continue }
+            if skip_hypr_omarchy && (e.name == "hypr" || e.name == "omarchy") { continue }
+            let full = "${dir}/${e.name}"
+            if max_depth >= 5u64 {
+                let st_ts = stat_mtime_sec(full)
+                out.push(DocRecord {
+                    kind: KIND_FILE
+                    ts_sec: st_ts
+                    title: "${e.name}/"
+                    subtitle: parent_short.clone()
+                    target: pack_target(TargetSpec { proto: "dir", id: "", cwd: full.clone(), path: full.clone() })
+                    body: ""
+                })
+            }
+            walk_user_files(full, home, max_depth - 1u64, stat_files, false, mut out, max_files)
+        } else if e.kind == std.sys.FileKind.File {
+            let full = "${dir}/${e.name}"
+            let st_ts = if stat_files { stat_mtime_sec(full) } else { 0i64 }
+            out.push(DocRecord {
+                kind: KIND_FILE
+                ts_sec: st_ts
+                title: e.name.clone()
+                subtitle: parent_short.clone()
+                target: pack_target(TargetSpec { proto: "file", id: "", cwd: dir.clone(), path: move full })
+                body: ""
+            })
+        }
+    }
+}
+
+/// Discover top-level file roots (`~/.config/hypr`, `~/.config/omarchy`, `~/.config`,
+/// `~/Work/*`, `~/Documents`, `~/Notes`, `~/Desktop`) and walk them in parallel across all cores.
+priv fn scan_user_files(home: str) -> Vec<DocRecord> needs { std.sys.Fs, std.tasks.Tasks } {
+    let file_roots = Vec.new<str>()
+    let cfg_dir = "${home}/.config"
+    // Priority config roots guarantee live Hyprland & Omarchy configs are always indexed with mtimes!
+    let extra_roots = [
+        "${home}/.config/hypr",
+        "${home}/.config/omarchy",
+        "${home}/.config",
+        "${home}/Documents",
+        "${home}/Notes",
+        "${home}/Desktop",
+    ]
+    for root in extra_roots {
+        if (try std.sys.Fs.exists(root)).ok() ?? false {
+            file_roots.push(root.clone())
+        }
+    }
+    let work_dir = "${home}/Work"
+    if (try std.sys.Fs.list(work_dir)) is .Ok(entries) {
+        for e in entries {
+            if e.kind == std.sys.FileKind.Dir && !should_skip_dir(e.name) {
+                file_roots.push("${work_dir}/${e.name}")
+            }
+        }
+    }
+    if file_roots.len() == 0u64 { return Vec.new<DocRecord>() }
+
+    let file_batches = std.tasks.par_map_dynamic(file_roots.view_of(), 1u64) { root =>
+        let local = Vec.new<DocRecord>()
+        let base = path_basename(root)
+        let parent = shorten_home(root, home)
+        let st_ts = stat_mtime_sec(root)
+        local.push(DocRecord {
+            kind: KIND_FILE
+            ts_sec: st_ts
+            title: "${base}/"
+            subtitle: move parent
+            target: pack_target(TargetSpec { proto: "dir", id: "", cwd: root.clone(), path: root.clone() })
+            body: ""
+        })
+        let is_priority_cfg = root == "${home}/.config/hypr" || root == "${home}/.config/omarchy"
+        let is_cfg_root = root == cfg_dir
+        walk_user_files(root, home, 6u64, is_priority_cfg, is_cfg_root, mut local, 15000u64)
+        local
+    }
+
+    let total = 0u64
+    for fb in file_batches { total += fb.len() }
+    let out = Vec.with_capacity<DocRecord>(total)
+    for fb in move file_batches {
+        out.append_move(move fb)
+    }
+    out
+}
+
+/// Process one transcript, OpenCode SQLite DB, or clipboard file.
+priv fn run_scan_job(job: ScanJob, home: str) -> MissBatch needs { std.sys.Fs, SqliteBridge } {
+    if job.size == 0u64 {
+        return MissBatch {
+            cached: CachedFile { path: job.path.clone(), mtime_ns: job.mtime_ns, size: 0u64, docs: [] }
+            scanned_bytes: 0u64
+            cacheable: true
+        }
+    }
+    if job.kind == KIND_OTHER_AGENT && job.path.ends_with(".db") {
+        match parse_opencode_sqlite(SqliteSourceSpec {
+            db_path: job.path.clone()
+            home: home.clone()
+            agent_id: job.agent_id.clone()
+            label: job.agent_label.clone()
+        }) {
+            .Some(docs) => {
+                return MissBatch {
+                    cached: CachedFile {
+                        path: job.path.clone()
+                        mtime_ns: job.mtime_ns
+                        size: job.size
+                        docs: move docs
+                    }
+                    scanned_bytes: job.size
+                    cacheable: true
+                }
+            }
+            .None => {
+                return MissBatch {
+                    cached: CachedFile { path: job.path.clone(), mtime_ns: job.mtime_ns, size: job.size, docs: [] }
+                    scanned_bytes: 0u64
+                    cacheable: false
+                }
+            }
+        }
+    }
+    let .Ok(mapped) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(job.path)) else {
+        return MissBatch {
+            cached: CachedFile { path: job.path.clone(), mtime_ns: job.mtime_ns, size: job.size, docs: [] }
+            scanned_bytes: 0u64
+            cacheable: false
+        }
+    }
+    let data = mapped.view_of()
+    let mtime_sec = job.mtime_ns / 1_000_000_000i64
+    let docs = if job.kind == KIND_CLAUDE {
+        parse_claude_jsonl(data, job.path, home, mtime_sec)
+    } else if job.kind == KIND_CODEX {
+        if job.path.ends_with("/history.jsonl") {
+            parse_codex_history(data)
+        } else {
+            parse_codex_jsonl(data, job.path, home, mtime_sec)
+        }
+    } else if job.kind == KIND_AGY {
+        parse_agy_jsonl(data, job.path, home, mtime_sec)
+    } else if job.kind == KIND_GROK {
+        parse_grok_jsonl(data, job.path, home, mtime_sec)
+    } else if job.kind == KIND_CURSOR {
+        parse_cursor_jsonl(data, job.path, home, mtime_sec)
+    } else if job.kind == KIND_OTHER_AGENT {
+        parse_generic_agent_jsonl(data, job.path, home, mtime_sec, job.agent_id, job.agent_label)
+    } else if job.kind == KIND_CLIP {
+        parse_clipboard_json(data, mtime_sec)
+    } else {
+        Vec.new<DocRecord>()
+    }
+    let scanned = mapped.len()
+    close_read_map(move mapped)
+    MissBatch {
+        cached: CachedFile {
+            path: job.path.clone()
+            mtime_ns: job.mtime_ns
+            size: job.size
+            docs: move docs
+        }
+        scanned_bytes: scanned
+        cacheable: true
+    }
+}
+
+/// Parallel incremental corpus scan across all cores, overlapping user file walks with
+/// transcript cache loading, discovery, parsing, and atomic cache persistence.
+pub fn scan_all(home: str, cache_path: str, force_full: bool) -> ScanResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, SqliteBridge } {
+    scope {
+        let files_task = fork {
+            scan_user_files(home)
+        }
+        let cache_task = fork {
+            if force_full { Map.new<str, CachedFile>() } else { load_transcript_cache(cache_path) }
+        }
+
+        let jobs = discover_transcript_jobs(home)
+        let cache = std.tasks.Task.join_ok(move cache_task)
+
+        let hit_entries = Vec.with_capacity<CachedFile>(jobs.len())
+        let misses = Vec.new<ScanJob>()
+        let cache_hits = 0u32
+        let cache_misses = 0u32
+
+        for job in move jobs {
+            if cache.remove(job.path) is .Some(cached) {
+                if cached.mtime_ns == job.mtime_ns && cached.size == job.size {
+                    hit_entries.push(move cached)
+                    cache_hits += 1u32
+                    continue
+                }
+            }
+            misses.push(move job)
+            cache_misses += 1u32
+        }
+
+        let total_bytes = 0u64
+        let final_entries = move hit_entries
+        if misses.len() > 0u64 {
+            // Longest-processing-time-first: start largest transcripts first to avoid tail stragglers.
+            if misses.len() > 1u64 {
+                misses.sort_by() { a, b =>
+                    if a.size > b.size { std.Ordering.Less }
+                    else if a.size < b.size { std.Ordering.Greater }
+                    else { std.Ordering.Equal }
+                }
+            }
+            let miss_batches = std.tasks.par_map_dynamic(misses.view_of(), 1u64) { job =>
+                run_scan_job(job, home)
+            }
+            final_entries.reserve(miss_batches.len())
+            for mb in move miss_batches {
+                total_bytes += mb.scanned_bytes
+                if mb.cacheable {
+                    final_entries.push(move mb.cached)
+                }
+            }
+        }
+
+        if cache_misses > 0u32 || force_full {
+            save_transcript_cache(cache_path, final_entries.view_of())
+        }
+
+        let file_docs = std.tasks.Task.join_ok(move files_task)
+
+        let total_docs = file_docs.len()
+        // Collect known Codex session -> (cwd, path) from rollout files so history.jsonl
+        // entries inherit real workspace paths for terminal/T3 resume.
+        let codex_meta = Map.new<str, str>()
+        for e in final_entries {
+            total_docs += e.docs.len()
+            for d in e.docs {
+                if d.kind == KIND_CODEX {
+                    let (_, sid, cwd, _) = unpack_target(d.target)
+                    if sid.len() > 0u64 && cwd.len() > 0u64 {
+                        codex_meta.insert(move sid, move cwd)
+                    }
+                }
+            }
+        }
+        let all_docs = Vec.with_capacity<DocRecord>(total_docs)
+        for e in move final_entries {
+            for d in move e.docs {
+                if d.kind == KIND_CODEX {
+                    let (proto, sid, cwd, path) = unpack_target(d.target)
+                    if sid.len() > 0u64 && cwd.len() == 0u64 {
+                        if (try codex_meta.get(sid)).ok() is .Some(found_cwd) {
+                            let new_sub = "Codex · ${shorten_home(found_cwd, home)}"
+                            let new_tgt = pack_target(TargetSpec { proto: move proto, id: move sid, cwd: move found_cwd, path: move path })
+                            all_docs.push(DocRecord {
+                                kind: d.kind
+                                ts_sec: d.ts_sec
+                                title: move d.title
+                                subtitle: move new_sub
+                                target: move new_tgt
+                                body: move d.body
+                            })
+                            continue
+                        }
+                    }
+                }
+                all_docs.push(move d)
+            }
+        }
+        all_docs.append_move(move file_docs)
+
+        ScanResult {
+            docs: move all_docs
+            scanned_bytes: total_bytes
+            cache_hits
+            cache_misses
+        }
+    }
+}

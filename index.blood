@@ -1,0 +1,1286 @@
+/// Compact binary trigram inverted index (`RCL1`) with 16-core parallel radix build,
+/// galloping posting intersection, bounded top-K selection, and zero-copy `mmap` queries.
+namespace recall
+
+priv const HEADER_BYTES: u64 = 80u64
+priv const DOC_ENTRY_BYTES: u64 = 48u64
+priv const TRIGRAM_ENTRY_BYTES: u64 = 12u64
+priv const NUM_BUCKETS: u64 = 256u64
+priv const RADIX_THRESHOLD: u64 = 4096u64
+
+@inline
+@overflow(wrap)
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    read_u32_le(data, off).to_u64() | (read_u32_le(data, off + 4u64).to_u64() << 32u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn read_i64_le(data: [u8], off: u64) -> i64 {
+    read_u64_le(data, off).to_i64()
+}
+
+@inline
+@overflow(wrap)
+priv fn pack_trigram(b0: u8, b1: u8, b2: u8) -> u32 {
+    (b0.to_u32() << 16u32) | (b1.to_u32() << 8u32) | b2.to_u32()
+}
+
+/// Extract lowercased 3-byte trigrams from byte slice `b` directly into 256 radix
+/// buckets partitioned by the top 8 bits (`b0`) of the 24-bit trigram key.
+/// Entries are packed as `(tri_key << 32) | doc_id` in non-decreasing `doc_id` order.
+@overflow(wrap)
+priv fn emit_trigrams(b: [u8], doc_id: u32, mut buckets: Vec<Vec<u64>>) {
+    let n = b.len()
+    if n < 3u64 { return }
+    let doc_lo = doc_id.to_u64()
+    let b0 = ascii_lower(b[0u64])
+    let b1 = ascii_lower(b[1u64])
+    let i = 0u64
+    while i + 2u64 < n {
+        let b2 = ascii_lower(b[i + 2u64])
+        // Skip pure whitespace trigrams to keep the index tight and fast.
+        if !(b0 == ' ' && b1 == ' ' && b2 == ' ') {
+            let key = pack_trigram(b0, b1, b2)
+            let packed = (key.to_u64() << 32u64) | doc_lo
+            buckets[b0.to_u64()].push(packed)
+        }
+        b0 = b1
+        b1 = b2
+        i += 1u64
+    }
+}
+
+@derive(Copy)
+priv struct BucketJob {
+    bk: u64
+    raw_count: u64
+}
+
+priv struct BucketOut {
+    bk: u64
+    tri_bin: std.bytes.Bytes
+    post_bin: std.bytes.Bytes
+    tri_count: u32
+    post_count: u64
+}
+
+/// Small-bucket path: merge, sort, deduplicate, and serialize into `BucketOut`.
+@overflow(wrap)
+priv fn build_bucket_small(chunk_buckets: [Vec<Vec<u64>>], bk: u64, raw_count: u64) -> BucketOut {
+    let merged = Vec.with_capacity<u64>(raw_count)
+    let c = 0u64
+    let nc = chunk_buckets.len()
+    while c < nc {
+        merged.append_copy(chunk_buckets[c][bk])
+        c += 1u64
+    }
+    merged.sort()
+
+    let tri_bin = std.bytes.Bytes.with_capacity(256u64 * TRIGRAM_ENTRY_BYTES)
+    let post_bin = std.bytes.Bytes.with_capacity(merged.len() * 4u64)
+    let tri_count = 0u32
+    let post_total = 0u64
+    let pi = 0u64
+    let pn = merged.len()
+    while pi < pn {
+        let tri = (merged[pi] >> 32u64).to_u32()
+        let post_start = post_total.to_u32()
+        let run_len = 0u32
+        let prev_doc = std.u32.MAX
+        while pi < pn && (merged[pi] >> 32u64).to_u32() == tri {
+            let doc_id = (merged[pi] & 0xFFFF_FFFFu64).to_u32()
+            if doc_id != prev_doc {
+                post_bin.push_u32_le(doc_id)
+                prev_doc = doc_id
+                run_len += 1u32
+                post_total += 1u64
+            }
+            pi += 1u64
+        }
+        tri_bin.push_u32_le(tri)
+        tri_bin.push_u32_le(post_start)
+        tri_bin.push_u32_le(run_len)
+        tri_count += 1u32
+    }
+
+    BucketOut {
+        bk
+        tri_bin: move tri_bin
+        post_bin: move post_bin
+        tri_count
+        post_count: post_total
+    }
+}
+
+/// Large-bucket O(N) zero-sort counting-scatter path over the 16-bit trigram suffix `(b1 << 8) | b2`.
+/// Because chunks and `doc_id`s within each chunk are emitted in strictly non-decreasing order,
+/// duplicates are adjacent and scattered postings are automatically sorted!
+@overflow(wrap)
+priv fn build_bucket_radix(chunk_buckets: [Vec<Vec<u64>>], bk: u64) -> BucketOut {
+    let counts = Vec.filled<u32>(65536u64, 0u32)
+    let last_doc = Vec.filled<u32>(65536u64, std.u32.MAX)
+    let min_sub = 65536u64
+    let max_sub = 0u64
+
+    // Pass 1: count exact deduplicated posting run lengths per 16-bit suffix.
+    let c = 0u64
+    let nc = chunk_buckets.len()
+    while c < nc {
+        let slice = chunk_buckets[c][bk].view_of()
+        let sn = slice.len()
+        let i = 0u64
+        while i < sn {
+            let val = slice[i]
+            let sub = (val >> 32u64) & 0xFFFFu64
+            let doc_id = (val & 0xFFFF_FFFFu64).to_u32()
+            if last_doc[sub] != doc_id {
+                last_doc[sub] = doc_id
+                counts[sub] = counts[sub] + 1u32
+                if sub < min_sub { min_sub = sub }
+                if sub > max_sub { max_sub = sub }
+            }
+            i += 1u64
+        }
+        c += 1u64
+    }
+
+    // Pass 2: prefix sum into write offsets, emit sorted tri_bin, and reset active last_doc slots.
+    let tri_bin = std.bytes.Bytes.with_capacity(2048u64 * TRIGRAM_ENTRY_BYTES)
+    let tri_count = 0u32
+    let post_total = 0u64
+    let bk_hi = bk.to_u32() << 16u32
+    if min_sub <= max_sub {
+        let sub = min_sub
+        while sub <= max_sub {
+            let run_len = counts[sub]
+            if run_len > 0u32 {
+                let post_start = post_total.to_u32()
+                tri_bin.push_u32_le(bk_hi | sub.to_u32())
+                tri_bin.push_u32_le(post_start)
+                tri_bin.push_u32_le(run_len)
+                counts[sub] = post_start
+                last_doc[sub] = std.u32.MAX
+                post_total += run_len.to_u64()
+                tri_count += 1u32
+            }
+            sub += 1u64
+        }
+    }
+
+    // Pass 3: scatter deduplicated u32 doc_ids straight into pre-sized post_bin.
+    let post_bin = std.bytes.Bytes.zeroed(post_total * 4u64)
+    c = 0u64
+    while c < nc {
+        let slice = chunk_buckets[c][bk].view_of()
+        let sn = slice.len()
+        let i = 0u64
+        while i < sn {
+            let val = slice[i]
+            let sub = (val >> 32u64) & 0xFFFFu64
+            let doc_id = (val & 0xFFFF_FFFFu64).to_u32()
+            if last_doc[sub] != doc_id {
+                last_doc[sub] = doc_id
+                let pos = counts[sub]
+                counts[sub] = pos + 1u32
+                post_bin.put_u32_le(pos.to_u64() * 4u64, doc_id)
+            }
+            i += 1u64
+        }
+        c += 1u64
+    }
+
+    BucketOut {
+        bk
+        tri_bin: move tri_bin
+        post_bin: move post_bin
+        tri_count
+        post_count: post_total
+    }
+}
+
+priv fn build_bucket(chunk_buckets: [Vec<Vec<u64>>], bk: u64, raw_count: u64) -> BucketOut {
+    if raw_count < RADIX_THRESHOLD {
+        build_bucket_small(chunk_buckets, bk, raw_count)
+    } else {
+        build_bucket_radix(chunk_buckets, bk)
+    }
+}
+
+/// Adjust bucket-local `post_off` values in `tri_bin` by adding cumulative `post_base`.
+@overflow(wrap)
+priv fn fixup_tri_offsets(mut tri_bin: std.bytes.Bytes, tri_count: u32, post_base: u32) {
+    let n = tri_count.to_u64()
+    let i = 0u64
+    while i < n {
+        let off = i * TRIGRAM_ENTRY_BYTES + 4u64
+        let local_off = read_u32_le(tri_bin.view_of(), off)
+        tri_bin.put_u32_le(off, local_off + post_base)
+        i += 1u64
+    }
+}
+
+/// Pack fixed-size doc table and UTF-8 string pool in one pre-sized pass.
+priv fn pack_docs_and_strings(docs: [DocRecord], str_bytes_total: u64) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    let n_docs = docs.len()
+    let str_pool = std.bytes.Bytes.with_capacity(str_bytes_total + 4u64)
+    let docs_bin = std.bytes.Bytes.with_capacity(n_docs * DOC_ENTRY_BYTES)
+    for d in docs {
+        let t_off = str_pool.len().to_u32()
+        let t_len = d.title.len().to_u32()
+        str_pool.push_str(d.title)
+
+        let s_off = str_pool.len().to_u32()
+        let s_len = d.subtitle.len().to_u32()
+        str_pool.push_str(d.subtitle)
+
+        let g_off = str_pool.len().to_u32()
+        let g_len = d.target.len().to_u32()
+        str_pool.push_str(d.target)
+
+        let b_off = str_pool.len().to_u32()
+        let b_len = d.body.len().to_u32()
+        if b_len > 0u32 {
+            str_pool.push_str(d.body)
+        }
+
+        docs_bin.push_byte(d.kind)
+        docs_bin.push_byte(0u8)
+        docs_bin.push_byte(0u8)
+        docs_bin.push_byte(0u8)
+        docs_bin.push_u32_le(0u32)
+        docs_bin.push_u64_le(d.ts_sec.to_u64())
+        docs_bin.push_u32_le(t_off)
+        docs_bin.push_u32_le(t_len)
+        docs_bin.push_u32_le(s_off)
+        docs_bin.push_u32_le(s_len)
+        docs_bin.push_u32_le(g_off)
+        docs_bin.push_u32_le(g_len)
+        docs_bin.push_u32_le(b_off)
+        docs_bin.push_u32_le(b_len)
+    }
+    // Pad string pool to 4-byte alignment so trigram/postings tables stay aligned.
+    while (str_pool.len() & 3u64) != 0u64 { str_pool.push_byte(0u8) }
+    (move docs_bin, move str_pool)
+}
+
+/// Build and atomically write the `RCL1` binary index to `index_path`.
+pub fn build_and_write_index(
+    docs: [DocRecord],
+    index_path: str,
+    scanned_bytes: u64,
+    start_ns: u64,
+    built_at_sec: i64,
+    scan_ms: u64,
+    cache_hits: u32,
+    cache_misses: u32,
+) -> IndexReport needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let build_t0 = std.sys.Clock.now()
+    let n_docs = docs.len()
+    let doc_count = n_docs.to_u32()
+
+    // Count per kind and compute exact string pool capacity in one linear scan.
+    let c_claude = 0u32
+    let c_codex = 0u32
+    let c_agy = 0u32
+    let c_file = 0u32
+    let c_clip = 0u32
+    let c_other_agents = 0u32
+    let str_bytes_total = 0u64
+    for d in docs {
+        match d.kind {
+            1u8 => c_claude += 1u32
+            2u8 => c_codex += 1u32
+            3u8 => c_agy += 1u32
+            4u8 => c_file += 1u32
+            5u8 => c_clip += 1u32
+            7u8 | 8u8 | 9u8 => c_other_agents += 1u32
+            _ => ()
+        }
+        str_bytes_total += d.title.len() + d.subtitle.len() + d.target.len() + d.body.len()
+    }
+
+    // Phase A: parallel trigram emission across 2048-doc chunks directly into 256 radix buckets.
+    let chunk_sz = 2048u64
+    let n_chunks = if n_docs == 0u64 { 0u64 } else { (n_docs + chunk_sz - 1u64) / chunk_sz }
+    let chunk_ids = Vec.with_capacity<u64>(n_chunks)
+    let cid_i = 0u64
+    while cid_i < n_chunks {
+        chunk_ids.push(cid_i)
+        cid_i += 1u64
+    }
+
+    let chunk_buckets = std.tasks.par_map_dynamic(chunk_ids.view_of(), 1u64) { cid =>
+        let lo = cid * chunk_sz
+        let hi = std.num.min<u64>(lo + chunk_sz, n_docs)
+        let local = Vec.with_capacity<Vec<u64>>(NUM_BUCKETS)
+        let b_init = 0u64
+        while b_init < NUM_BUCKETS {
+            local.push(Vec.new<u64>())
+            b_init += 1u64
+        }
+        let i = lo
+        while i < hi {
+            let d = docs[i]
+            let id = i.to_u32()
+            let t_bytes: [u8] = d.title
+            emit_trigrams(t_bytes, id, mut local)
+
+            // For file docs, strip noisy "~/Work/" or "~/" prefix before indexing trigrams
+            // while still preserving the full subtitle in the string pool for display/verify.
+            let s_bytes: [u8] = d.subtitle
+            if d.kind == KIND_FILE {
+                if d.subtitle.starts_with("~/Work/") {
+                    emit_trigrams(s_bytes[7u64..s_bytes.len()], id, mut local)
+                } else if d.subtitle.starts_with("~/") {
+                    emit_trigrams(s_bytes[2u64..s_bytes.len()], id, mut local)
+                } else {
+                    emit_trigrams(s_bytes, id, mut local)
+                }
+            } else {
+                emit_trigrams(s_bytes, id, mut local)
+            }
+
+            if d.body.len() >= 3u64 {
+                let b_bytes: [u8] = d.body
+                emit_trigrams(b_bytes, id, mut local)
+            }
+            i += 1u64
+        }
+        local
+    }
+
+    // Phase B: size each radix bucket across chunks and schedule largest-first (LPT).
+    let jobs = Vec.with_capacity<BucketJob>(NUM_BUCKETS)
+    let bk = 0u64
+    while bk < NUM_BUCKETS {
+        let total = 0u64
+        let c = 0u64
+        while c < n_chunks {
+            total += chunk_buckets[c][bk].len()
+            c += 1u64
+        }
+        if total > 0u64 {
+            jobs.push(BucketJob { bk, raw_count: total })
+        }
+        bk += 1u64
+    }
+    let _ = jobs.sort_by() { a, b =>
+        if a.raw_count > b.raw_count { std.Ordering.Less }
+        else if a.raw_count < b.raw_count { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+
+    // Phase C: build all radix buckets in parallel across all cores while concurrently packing
+    // the doc table and string pool!
+    let (docs_bin, str_pool, bucket_outs) = scope {
+        let pack_task = fork { pack_docs_and_strings(docs, str_bytes_total) }
+        let b_outs = std.tasks.par_map_dynamic(jobs.view_of(), 1u64) { job =>
+            build_bucket(chunk_buckets.view_of(), job.bk, job.raw_count)
+        }
+        let (db, sp) = std.tasks.Task.join_ok(move pack_task)
+        (move db, move sp, move b_outs)
+    }
+
+    // Phase D: restore ascending bucket order, fix up global post_off, and serialize RCL1.
+    let _ = bucket_outs.sort_by() { a, b =>
+        if a.bk < b.bk { std.Ordering.Less }
+        else if a.bk > b.bk { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+
+    let tri_count = 0u32
+    let post_total = 0u64
+    let tri_bytes_total = 0u64
+    let post_bytes_total = 0u64
+    let bi = 0u64
+    let nb = bucket_outs.len()
+    while bi < nb {
+        let base_post = post_total.to_u32()
+        if base_post > 0u32 {
+            fixup_tri_offsets(mut bucket_outs[bi].tri_bin, bucket_outs[bi].tri_count, base_post)
+        }
+        tri_count += bucket_outs[bi].tri_count
+        post_total += bucket_outs[bi].post_count
+        tri_bytes_total += bucket_outs[bi].tri_bin.len()
+        post_bytes_total += bucket_outs[bi].post_bin.len()
+        bi += 1u64
+    }
+
+    let docs_off = HEADER_BYTES
+    let str_off = docs_off + docs_bin.len()
+    let tri_off = str_off + str_pool.len()
+    let post_off = tri_off + tri_bytes_total
+    let total_size = post_off + post_bytes_total
+
+    let header_elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+
+    let hdr = std.bytes.Bytes.with_capacity(HEADER_BYTES)
+    // Header (80 bytes)
+    hdr.push_str("RCL1")
+    hdr.push_u32_le(1u32)
+    hdr.push_u32_le(doc_count)
+    hdr.push_u32_le(tri_count)
+    hdr.push_u32_le(c_claude)
+    hdr.push_u32_le(c_codex)
+    hdr.push_u32_le(c_agy)
+    hdr.push_u32_le(c_file)
+    hdr.push_u32_le(c_clip)
+    hdr.push_u32_le(c_other_agents)
+    hdr.push_u64_le(header_elapsed_ms)
+    hdr.push_u64_le(built_at_sec.to_u64())
+    hdr.push_u64_le(str_off)
+    hdr.push_u64_le(tri_off)
+    hdr.push_u64_le(post_off)
+
+    // Coalesce small tri_bin tables (~0.5 MB total), then stream-write directly to fd
+    // with zero giant intermediate buffer copy!
+    let tri_all = std.bytes.Bytes.with_capacity(tri_bytes_total)
+    bi = 0u64
+    while bi < nb {
+        tri_all.push_bytes(bucket_outs[bi].tri_bin.view_of())
+        bi += 1u64
+    }
+
+    let tmp_path = "${index_path}.${build_t0}.tmp"
+    {
+        let fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, hdr.view_of())?
+        if docs_bin.len() > 0u64 {
+            std.sys.Fs.write_all(fd, docs_bin.view_of())?
+        }
+        if str_pool.len() > 0u64 {
+            std.sys.Fs.write_all(fd, str_pool.view_of())?
+        }
+        if tri_all.len() > 0u64 {
+            std.sys.Fs.write_all(fd, tri_all.view_of())?
+        }
+        bi = 0u64
+        while bi < nb {
+            if bucket_outs[bi].post_bin.len() > 0u64 {
+                std.sys.Fs.write_all(fd, bucket_outs[bi].post_bin.view_of())?
+            }
+            bi += 1u64
+        }
+    }
+    std.sys.Fs.rename(tmp_path, index_path)?
+
+    let index_bytes = total_size
+
+    let now_ns = std.sys.Clock.now()
+    let build_ms = (now_ns - build_t0) / 1_000_000u64
+    let elapsed_ms = (now_ns - start_ns) / 1_000_000u64
+
+    IndexReport {
+        index_path: index_path.clone()
+        total_docs: doc_count
+        claude_docs: c_claude
+        codex_docs: c_codex
+        agy_docs: c_agy
+        other_agent_docs: c_other_agents
+        file_docs: c_file
+        clip_docs: c_clip
+        trigrams: tri_count
+        postings: post_total
+        scanned_bytes
+        index_bytes
+        cache_hits
+        cache_misses
+        scan_ms
+        build_ms
+        elapsed_ms
+    }
+}
+
+pub fn read_stats(data: [u8], index_path: str) -> StatsResponse {
+    if data.len() < HEADER_BYTES || data[0] != 'R' || data[1] != 'C' || data[2] != 'L' || data[3] != '1' {
+        return StatsResponse {
+            index_path: index_path.clone(), total_docs: 0u32, claude_docs: 0u32, codex_docs: 0u32,
+            agy_docs: 0u32, other_agent_docs: 0u32, file_docs: 0u32, clip_docs: 0u32, trigrams: 0u32,
+            index_bytes: data.len(), build_ms: 0u64, built_at_sec: 0i64
+        }
+    }
+    StatsResponse {
+        index_path: index_path.clone()
+        total_docs: read_u32_le(data, 8u64)
+        trigrams: read_u32_le(data, 12u64)
+        claude_docs: read_u32_le(data, 16u64)
+        codex_docs: read_u32_le(data, 20u64)
+        agy_docs: read_u32_le(data, 24u64)
+        file_docs: read_u32_le(data, 28u64)
+        clip_docs: read_u32_le(data, 32u64)
+        other_agent_docs: read_u32_le(data, 36u64)
+        build_ms: read_u64_le(data, 40u64)
+        built_at_sec: read_i64_le(data, 48u64)
+        index_bytes: data.len()
+    }
+}
+
+/// Fast linear header scan returning exact doc and distinct-session counts per indexed agent.
+pub fn read_agents(data: [u8]) -> AgentsResponse {
+    if data.len() < HEADER_BYTES || data[0] != 'R' || data[1] != 'C' || data[2] != 'L' || data[3] != '1' {
+        return AgentsResponse { total_docs: 0u32, agents: [] }
+    }
+    let doc_count = read_u32_le(data, 8u64)
+    let str_off = read_u64_le(data, 56u64)
+    let docs_off = HEADER_BYTES
+    let doc_counts = Map.new<str, u32>()
+    let sess_counts = Map.new<str, u32>()
+    let seen_sessions = Set.new<str>()
+    let order = Vec.new<str>()
+
+    let i = 0u32
+    while i < doc_count {
+        let entry = docs_off + i.to_u64() * DOC_ENTRY_BYTES
+        let dk = data[entry]
+        if is_agent_kind(dk) {
+            let tgt = slice_str(data, str_off, read_u32_le(data, entry + 32u64), read_u32_le(data, entry + 36u64))
+            let (proto, sid, _, _) = unpack_target(tgt)
+            let aid = if proto.len() > 0u64 { move proto } else { kind_name(dk) }
+            match (try doc_counts.get(aid)).ok() {
+                .Some(n) => {
+                    doc_counts.insert(aid.clone(), n + 1u32)
+                }
+                .None => {
+                    order.push(aid.clone())
+                    doc_counts.insert(aid.clone(), 1u32)
+                    sess_counts.insert(aid.clone(), 0u32)
+                }
+            }
+            if sid.len() > 0u64 {
+                let skey = "${aid}${TARGET_SEP}${sid}"
+                if seen_sessions.insert(move skey) {
+                    let prev_s = (try sess_counts.get(aid)).ok() ?? 0u32
+                    sess_counts.insert(move aid, prev_s + 1u32)
+                }
+            }
+        }
+        i += 1u32
+    }
+
+    let out = Vec.with_capacity<AgentCount>(order.len())
+    for aid in move order {
+        let dc = (try doc_counts.get(aid)).ok() ?? 0u32
+        let sc = (try sess_counts.get(aid)).ok() ?? 0u32
+        out.push(AgentCount { id: move aid, docs: dc, sessions: sc })
+    }
+    let _ = out.sort_by() { a, b =>
+        if a.sessions > b.sessions { std.Ordering.Less }
+        else if a.sessions < b.sessions { std.Ordering.Greater }
+        else if a.docs > b.docs { std.Ordering.Less }
+        else if a.docs < b.docs { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    AgentsResponse { total_docs: doc_count, agents: move out }
+}
+
+@derive(Copy)
+priv struct PostSpan {
+    off: u32
+    len: u32
+}
+
+/// Binary search sorted trigram table inside mmap'd `data`.
+@overflow(wrap)
+priv fn lookup_trigram(data: [u8], tri_off: u64, tri_count: u32, key: u32) -> Option<PostSpan> {
+    if tri_count == 0u32 { return .None }
+    let lo = 0u64
+    let hi = tri_count.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) >> 1u64
+        let entry = tri_off + mid * TRIGRAM_ENTRY_BYTES
+        let k = read_u32_le(data, entry)
+        if k == key {
+            return .Some(PostSpan {
+                off: read_u32_le(data, entry + 4u64)
+                len: read_u32_le(data, entry + 8u64)
+            })
+        } else if k < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Sorted `u32` posting intersection using exponential galloping when `b_len > na * 4`,
+/// falling back to a tight linear two-pointer merge otherwise.
+@overflow(wrap)
+priv fn intersect_posting(
+    data: [u8],
+    cands: [u32],
+    b_base: u64,
+    b_len: u64,
+    mut out: Vec<u32>,
+) {
+    out.clear()
+    let na = cands.len()
+    if na == 0u64 || b_len == 0u64 { return }
+
+    if b_len > na * 4u64 {
+        let ia = 0u64
+        let ib = 0u64
+        while ia < na && ib < b_len {
+            let va = cands[ia]
+            let vb = read_u32_le(data, b_base + ib * 4u64)
+            if vb == va {
+                out.push(va)
+                ia += 1u64
+                ib += 1u64
+            } else if vb > va {
+                ia += 1u64
+            } else {
+                // Exponential gallop: step = 1, 2, 4, 8, ... until data[ib + step] >= va.
+                let step = 1u64
+                let lo = ib
+                let hi = b_len
+                while ib + step < b_len {
+                    let probe = ib + step
+                    let vp = read_u32_le(data, b_base + probe * 4u64)
+                    if vp >= va {
+                        hi = probe + 1u64
+                        break
+                    }
+                    lo = probe
+                    step = step << 1u64
+                }
+                // Binary search [lo + 1, hi) for first element >= va.
+                let l = lo + 1u64
+                let r = hi
+                while l < r {
+                    let mid = l + ((r - l) >> 1u64)
+                    let vm = read_u32_le(data, b_base + mid * 4u64)
+                    if vm < va {
+                        l = mid + 1u64
+                    } else {
+                        r = mid
+                    }
+                }
+                ib = l
+                if ib < b_len && read_u32_le(data, b_base + ib * 4u64) == va {
+                    out.push(va)
+                    ib += 1u64
+                }
+                ia += 1u64
+            }
+        }
+    } else {
+        let ia = 0u64
+        let ib = 0u64
+        while ia < na && ib < b_len {
+            let va = cands[ia]
+            let vb = read_u32_le(data, b_base + ib * 4u64)
+            if va == vb {
+                out.push(va)
+                ia += 1u64
+                ib += 1u64
+            } else if va < vb {
+                ia += 1u64
+            } else {
+                ib += 1u64
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn lowercase_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let n = b.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        out.push(ascii_lower(b[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn slice_str(data: [u8], base: u64, off: u32, len: u32) -> str {
+    let s0 = base + off.to_u64()
+    let s1 = s0 + len.to_u64()
+    if s1 > data.len() || len == 0u32 { return "" }
+    (try std.text.from_utf8_slice(data[s0..s1])).ok() ?? ""
+}
+
+@derive(Copy)
+priv struct ScoredDoc {
+    doc_id: u32
+    score: i64
+    key_off: u64
+    key_len: u32
+}
+
+/// Extract zero-copy `(key_off, key_len)` for `"proto<sep>session_id"` on agent docs so
+/// `topk_push_distinct` deduplicates sessions in place with zero allocations or HashMaps.
+@inline
+@overflow(wrap)
+priv fn session_key_span(data: [u8], entry: u64, str_off: u64) -> (u64, u32) {
+    if !is_agent_kind(data[entry]) { return (0u64, 0u32) }
+    let t_off = read_u32_le(data, entry + 32u64).to_u64()
+    let t_len = read_u32_le(data, entry + 36u64).to_u64()
+    let s0 = str_off + t_off
+    let s1 = s0 + t_len
+    if t_len == 0u64 || s1 > data.len() { return (0u64, 0u32) }
+    let sep = 0x1Fu8
+    let p0 = find_byte_simd(data, s0, s1, sep)
+    if p0 >= s1 {
+        sep = '|'
+        p0 = find_byte_simd(data, s0, s1, sep)
+    }
+    if p0 + 1u64 >= s1 { return (0u64, 0u32) }
+    let p1 = find_byte_simd(data, p0 + 1u64, s1, sep)
+    if p1 <= p0 + 1u64 { return (0u64, 0u32) }
+    (s0, (p1 - s0).to_u32())
+}
+
+@inline
+@overflow(wrap)
+priv fn same_key_bytes(data: [u8], a_off: u64, b_off: u64, len: u64) -> bool {
+    if a_off == b_off { return true }
+    let k = 0u64
+    while k < len {
+        if data[a_off + k] != data[b_off + k] { return false }
+        k += 1u64
+    }
+    true
+}
+
+/// Maintain a bounded top-K array in descending `score` order with in-place per-session
+/// deduplication and O(1) rejection once full (`score <= min_score`).
+@overflow(wrap)
+priv fn topk_push_distinct(
+    data: [u8],
+    mut top: Vec<ScoredDoc>,
+    max_hits: u64,
+    doc_id: u32,
+    score: i64,
+    key_off: u64,
+    key_len: u32,
+    mut min_score: i64,
+) {
+    let n = top.len()
+    if n == max_hits && score <= min_score { return }
+
+    // If this agent session is already in `top`, keep only the highest-scoring turn.
+    if key_len > 0u32 {
+        let kl = key_len.to_u64()
+        let idx = 0u64
+        while idx < n {
+            if top[idx].key_len == key_len && same_key_bytes(data, top[idx].key_off, key_off, kl) {
+                if score <= top[idx].score { return }
+                let pos = idx
+                while pos > 0u64 && top[pos - 1u64].score < score {
+                    top[pos] = top[pos - 1u64]
+                    pos -= 1u64
+                }
+                top[pos] = ScoredDoc { doc_id, score, key_off, key_len }
+                if n == max_hits {
+                    min_score = top[n - 1u64].score
+                }
+                return
+            }
+            idx += 1u64
+        }
+    }
+
+    let item = ScoredDoc { doc_id, score, key_off, key_len }
+    if n == max_hits {
+        let pos = n - 1u64
+        while pos > 0u64 && top[pos - 1u64].score < score {
+            top[pos] = top[pos - 1u64]
+            pos -= 1u64
+        }
+        top[pos] = item
+        min_score = top[n - 1u64].score
+    } else {
+        top.push(item)
+        let pos = n
+        while pos > 0u64 && top[pos - 1u64].score < score {
+            top[pos] = top[pos - 1u64]
+            pos -= 1u64
+        }
+        top[pos] = item
+        if top.len() == max_hits {
+            min_score = top[max_hits - 1u64].score
+        }
+    }
+}
+
+/// Parse optional inline prefix filter (`claude:`, `codex:`, `agy:`, `t3:`, `grok:`, `cursor:`,
+/// `pi:`, `omp:`, `opencode:`, `devin:`, `copilot:`, `qwen:`, `kimi:`, `kilo:`, `hermes:`,
+/// `muse:`, `ori:`, `dsh:`, `mcode:`, `crush:`, `amp:`, `agents:`, `files:`, `clip:`, plus `@...`).
+priv fn parse_inline_filter(raw: str, default_kind: u8, default_proto: str) -> (u8, str, str) {
+    let q = raw.trim()
+    let ql_bytes = lowercase_bytes(q)
+    let ql = (try std.text.from_utf8_slice(ql_bytes.view_of())).ok() ?? q.clone()
+
+    // Check `<prefix>:<rest>` for any known scope or Omarchy agent harness.
+    let qb: [u8] = ql
+    let win = std.num.min<u64>(qb.len(), 18u64)
+    let colon = find_byte_simd(qb, 0u64, win, ':')
+    if colon > 0u64 && colon < win {
+        let tok = ql[0u64..colon].clone()
+        let rest = q[colon + 1u64..q.len()].trim()
+        if tok == "f" || tok == "file" || tok == "files" { return (KIND_FILE, "", move rest) }
+        if tok == "c" || tok == "clip" || tok == "clipboard" { return (KIND_CLIP, "", move rest) }
+        let (k, p) = parse_kind_proto(tok)
+        if k != KIND_ALL {
+            return (k, move p, move rest)
+        }
+    }
+
+    // Legacy `@agent <query>` syntax (search full string for ASCII space so UTF-8 boundaries stay exact).
+    if ql.starts_with("@") {
+        let sp = find_byte_simd(qb, 1u64, qb.len(), ' ')
+        if sp > 1u64 && sp <= 18u64 {
+            let tok = ql[1u64..sp].clone()
+            let rest = if sp < q.len() { q[sp + 1u64..q.len()].trim() } else { "" }
+            let (k, p) = parse_kind_proto(tok)
+            if k != KIND_ALL {
+                return (k, move p, move rest)
+            }
+        }
+    }
+    (default_kind, default_proto.clone(), move q)
+}
+
+@inline
+@overflow(wrap)
+priv fn doc_matches_filter(
+    data: [u8],
+    entry: u64,
+    str_off: u64,
+    eff_kind: u8,
+    eff_proto: [u8],
+) -> bool {
+    let dk = data[entry]
+    if !kind_matches(dk, eff_kind) { return false }
+    let plen = eff_proto.len()
+    if plen == 0u64 { return true }
+    let t_off = read_u32_le(data, entry + 32u64).to_u64()
+    let t_len = read_u32_le(data, entry + 36u64).to_u64()
+    let s0 = str_off + t_off
+    if t_len < plen || s0 + t_len > data.len() { return false }
+    let k = 0u64
+    while k < plen {
+        if data[s0 + k] != eff_proto[k] { return false }
+        k += 1u64
+    }
+    t_len == plen || data[s0 + plen] == 0x1Fu8 || data[s0 + plen] == '|'
+}
+
+/// Extract whitespace-separated lowercased query terms.
+@overflow(wrap)
+priv fn split_terms(q: str) -> Vec<Vec<u8>> {
+    let b: [u8] = q
+    let terms = Vec.new<Vec<u8>>()
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+        let start = i
+        while i < n && b[i] != ' ' && b[i] != '\t' { i += 1u64 }
+        if i > start {
+            let t = Vec.with_capacity<u8>(i - start)
+            let k = start
+            while k < i {
+                t.push(ascii_lower(b[k]))
+                k += 1u64
+            }
+            terms.push(move t)
+        }
+    }
+    terms
+}
+
+/// Execute a sub-millisecond query directly against the mmap'd `RCL1` binary index!
+pub fn query_mapped(
+    data: [u8],
+    raw_query: str,
+    kind_override: u8,
+    limit: u64,
+    now_sec: i64,
+) -> QueryResponse needs { std.sys.Clock } {
+    query_mapped_proto(data, raw_query, kind_override, "", limit, now_sec)
+}
+
+pub fn query_mapped_proto(
+    data: [u8],
+    raw_query: str,
+    kind_override: u8,
+    proto_override: str,
+    limit: u64,
+    now_sec: i64,
+) -> QueryResponse needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    if data.len() < HEADER_BYTES || data[0] != 'R' || data[1] != 'C' || data[2] != 'L' || data[3] != '1' {
+        return QueryResponse {
+            query: raw_query.clone(), kind: if proto_override.len() > 0u64 { proto_override.clone() } else { kind_name(kind_override) }, elapsed_us: 0u64,
+            total_docs: 0u32, candidates: 0u32, hits: []
+        }
+    }
+
+    let doc_count = read_u32_le(data, 8u64)
+    let tri_count = read_u32_le(data, 12u64)
+    let str_off = read_u64_le(data, 56u64)
+    let tri_off = read_u64_le(data, 64u64)
+    let actual_post_off = read_u64_le(data, 72u64)
+    let docs_off = HEADER_BYTES
+
+    let (eff_kind, eff_proto, q_clean) = parse_inline_filter(raw_query, kind_override, proto_override)
+    let eff_proto_bytes: [u8] = eff_proto
+    let eff_kind_label = if eff_proto.len() > 0u64 { eff_proto.clone() } else { kind_name(eff_kind) }
+    let terms = split_terms(q_clean)
+    let max_hits = if limit == 0u64 { 20u64 } else if limit > 1000u64 { 1000u64 } else { limit }
+
+    // Empty query: return most recent DISTINCT conversations, clipboard entries, and directories
+    // with zero HashMap allocations via in-place session-distinct top-K selection.
+    if terms.len() == 0u64 {
+        let top = Vec.with_capacity<ScoredDoc>(max_hits)
+        let min_score = std.i64.MIN
+        let clip_cap = if eff_kind == KIND_ALL { std.num.min<u64>(3u64, max_hits) } else { max_hits }
+        let top_clips = Vec.with_capacity<ScoredDoc>(clip_cap)
+        let min_clip = std.i64.MIN
+        let i = 0u32
+        while i < doc_count {
+            let entry = docs_off + i.to_u64() * DOC_ENTRY_BYTES
+            let dk = data[entry]
+            if doc_matches_filter(data, entry, str_off, eff_kind, eff_proto_bytes) {
+                let ts = read_i64_le(data, entry + 8u64)
+                if dk == KIND_CLIP {
+                    let score = ts + (if eff_kind == KIND_ALL { 120i64 } else { 0i64 })
+                    if top_clips.len() < clip_cap || score > min_clip {
+                        topk_push_distinct(data, mut top_clips, clip_cap, i, score, 0u64, 0u32, mut min_clip)
+                    }
+                } else if top.len() < max_hits || ts > min_score {
+                    let (koff, klen) = session_key_span(data, entry, str_off)
+                    topk_push_distinct(data, mut top, max_hits, i, ts, koff, klen, mut min_score)
+                }
+            }
+            i += 1u32
+        }
+        for sd in top_clips {
+            if top.len() < max_hits || sd.score > min_score {
+                topk_push_distinct(data, mut top, max_hits, sd.doc_id, sd.score, 0u64, 0u32, mut min_score)
+            }
+        }
+        let hits = finalize_top_hits(data, docs_off, str_off, top.view_of())
+        let elapsed_us = (std.sys.Clock.now() - t0) / 1000u64
+        return QueryResponse {
+            query: move q_clean, kind: move eff_kind_label, elapsed_us,
+            total_docs: doc_count, candidates: doc_count, hits: move hits
+        }
+    }
+
+    // Collect trigram posting lists for every term of length >= 3!
+    let spans = Vec.new<PostSpan>()
+    let empty_intersect = false
+    for term in terms {
+        let tn = term.len()
+        if tn >= 3u64 {
+            let k = 0u64
+            while k + 2u64 < tn {
+                let key = pack_trigram(term[k], term[k + 1u64], term[k + 2u64])
+                match lookup_trigram(data, tri_off, tri_count, key) {
+                    .Some(sp) => spans.push(sp)
+                    .None => { empty_intersect = true; break }
+                }
+                k += 1u64
+            }
+        }
+        if empty_intersect { break }
+    }
+
+    if empty_intersect {
+        let elapsed_us = (std.sys.Clock.now() - t0) / 1000u64
+        return QueryResponse {
+            query: move q_clean, kind: move eff_kind_label, elapsed_us,
+            total_docs: doc_count, candidates: 0u32, hits: []
+        }
+    }
+
+    // Build candidate doc_id list via rarest-first galloping sorted posting intersection!
+    let cands = Vec.new<u32>()
+    if spans.len() > 0u64 {
+        // Sort spans ascending by (len, off) so we start from the tiniest posting list
+        // and can skip duplicate trigrams in O(1).
+        let _ = spans.sort_by() { a, b =>
+            if a.len < b.len { std.Ordering.Less }
+            else if a.len > b.len { std.Ordering.Greater }
+            else if a.off < b.off { std.Ordering.Less }
+            else if a.off > b.off { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+        let first = spans[0]
+        let f_base = actual_post_off + first.off.to_u64() * 4u64
+        let f_len = first.len.to_u64()
+        let i = 0u64
+        if eff_kind == KIND_ALL {
+            cands.reserve(f_len)
+            while i < f_len {
+                cands.push(read_u32_le(data, f_base + i * 4u64))
+                i += 1u64
+            }
+        } else {
+            // Filter by kind immediately during initial posting load so kind-scoped
+            // queries (e.g. `claude:omarchy` or `grok:acme`) drop unrelated kinds before intersection!
+            let kind_cap = match eff_kind {
+                1u8 => read_u32_le(data, 16u64).to_u64()
+                2u8 => read_u32_le(data, 20u64).to_u64()
+                3u8 => read_u32_le(data, 24u64).to_u64()
+                4u8 => read_u32_le(data, 28u64).to_u64()
+                5u8 => read_u32_le(data, 32u64).to_u64()
+                6u8 => (read_u32_le(data, 16u64) + read_u32_le(data, 20u64) + read_u32_le(data, 24u64) + read_u32_le(data, 36u64)).to_u64()
+                7u8 | 8u8 | 9u8 => read_u32_le(data, 36u64).to_u64()
+                _ => f_len
+            }
+            cands.reserve(std.num.min<u64>(f_len, kind_cap))
+            while i < f_len {
+                let doc_id = read_u32_le(data, f_base + i * 4u64)
+                if doc_matches_filter(data, docs_off + doc_id.to_u64() * DOC_ENTRY_BYTES, str_off, eff_kind, eff_proto_bytes) {
+                    cands.push(doc_id)
+                }
+                i += 1u64
+            }
+        }
+        let prev_off = first.off
+        let prev_len = first.len
+        let s_ix = 1u64
+        let next = Vec.with_capacity<u32>(cands.len())
+        while s_ix < spans.len() && cands.len() > 0u64 {
+            let sp = spans[s_ix]
+            if sp.off == prev_off && sp.len == prev_len {
+                s_ix += 1u64
+                continue
+            }
+            prev_off = sp.off
+            prev_len = sp.len
+            let b_base = actual_post_off + sp.off.to_u64() * 4u64
+            let b_len = sp.len.to_u64()
+            intersect_posting(data, cands.view_of(), b_base, b_len, mut next)
+            let old = std.mem.replace(mut cands, move next)
+            next = move old
+            s_ix += 1u64
+        }
+    } else {
+        // Short 1-2 character query: scan all docs matching kind.
+        cands.reserve(doc_count.to_u64())
+        let i = 0u32
+        while i < doc_count {
+            if eff_kind == KIND_ALL || doc_matches_filter(data, docs_off + i.to_u64() * DOC_ENTRY_BYTES, str_off, eff_kind, eff_proto_bytes) {
+                cands.push(i)
+            }
+            i += 1u32
+        }
+    }
+
+    let cand_count = cands.len().to_u32()
+    let full_q_lower = lowercase_bytes(q_clean)
+    let full_q_len = full_q_lower.len()
+    let n_terms = terms.len()
+    let top = Vec.with_capacity<ScoredDoc>(max_hits)
+    let min_score = std.i64.MIN
+
+    for doc_id in cands {
+        let entry = docs_off + doc_id.to_u64() * DOC_ENTRY_BYTES
+        let dk = data[entry]
+
+        let t_off = read_u32_le(data, entry + 16u64)
+        let t_len = read_u32_le(data, entry + 20u64)
+        let s_off = read_u32_le(data, entry + 24u64)
+        let s_len = read_u32_le(data, entry + 28u64)
+        let b_off = read_u32_le(data, entry + 40u64)
+        let b_len = read_u32_le(data, entry + 44u64)
+
+        let ts0 = str_off + t_off.to_u64()
+        let ts1 = ts0 + t_len.to_u64()
+        let ss0 = str_off + s_off.to_u64()
+        let ss1 = ss0 + s_len.to_u64()
+        let has_body = b_len > 0u32
+        let bs0 = str_off + b_off.to_u64()
+        let bs1 = bs0 + b_len.to_u64()
+
+        // Compute exact recency + kind bonus up front (same 64B cache line as entry)
+        // so branch-and-bound pruning can skip subtitle/body scans for guaranteed losers!
+        let base_bonus = 0i64
+        let ts = read_i64_le(data, entry + 8u64)
+        if ts > 0i64 && now_sec > ts {
+            let age_hours = (now_sec - ts) / 3600i64
+            if age_hours < 720i64 {
+                base_bonus += 720i64 - age_hours
+            }
+        }
+        if is_agent_kind(dk) {
+            base_bonus += 220i64
+        } else if dk == KIND_CLIP {
+            base_bonus += 160i64
+        } else if dk == KIND_FILE && s_len >= 9u32 && data[ss0] == '~' && data[ss0 + 1u64] == '/'
+            && data[ss0 + 2u64] == '.' && data[ss0 + 3u64] == 'c' && data[ss0 + 4u64] == 'o' {
+            // Boost live ~/.config/ files above repo copies in ~/Work/ when filenames tie.
+            base_bonus += 180i64
+        }
+
+        let top_full = top.len() == max_hits
+        let max_non_title_term = 180i64 + (if has_body { 210i64 } else { 0i64 })
+        let max_full_term = 1100i64 + max_non_title_term
+        let exact_title_len_ok = t_len.to_u64() == full_q_len
+
+        // Verify ALL query terms match somewhere across title/subtitle/body.
+        let all_ok = true
+        let all_in_title = true
+        let all_in_body = has_body
+        let score = base_bonus
+        let ti = 0u64
+        while ti < n_terms {
+            let tv = terms[ti].view_of()
+            let in_title: Option<u64> = if t_len > 0u32 { bytes_find_ci(data, ts0, ts1, tv) } else { .None }
+            if in_title is .Some(pos) {
+                score += 600i64
+                if pos == ts0 { score += 500i64 }
+                else if !is_word_byte(data[pos - 1u64]) { score += 250i64 }
+            } else {
+                all_in_title = false
+            }
+
+            // Exact upper-bound pruning: if even matching subtitle, body, all remaining terms,
+            // phrase, and exact-title bonuses cannot beat `min_score`, skip remaining scans!
+            if top_full {
+                let rem_after = (n_terms - 1u64 - ti).to_i64()
+                let max_phrase = if n_terms > 1u64 {
+                    if all_in_title { 1200i64 } else if has_body { 650i64 } else { 0i64 }
+                } else {
+                    0i64
+                }
+                let max_exact = if all_in_title && exact_title_len_ok { 2000i64 } else { 0i64 }
+                let upper = score + max_non_title_term + rem_after * max_full_term + max_phrase + max_exact
+                if upper <= min_score {
+                    all_ok = false
+                    break
+                }
+            }
+
+            let in_sub: Option<u64> = if s_len > 0u32 { bytes_find_ci(data, ss0, ss1, tv) } else { .None }
+            let in_body: Option<u64> = if has_body { bytes_find_ci(data, bs0, bs1, tv) } else { .None }
+            if in_title.is_none() && in_sub.is_none() && in_body.is_none() {
+                all_ok = false
+                break
+            }
+            if in_sub.is_some() { score += 180i64 }
+            if in_body is .Some(pos) {
+                score += 120i64
+                if pos == bs0 || !is_word_byte(data[pos - 1u64]) { score += 90i64 }
+            } else {
+                all_in_body = false
+            }
+            ti += 1u64
+        }
+        if !all_ok { continue }
+
+        // Exact multi-word phrase bonus (only scan title/body if all terms matched there!).
+        if n_terms > 1u64 {
+            if all_in_title && t_len.to_u64() >= full_q_len && bytes_find_ci(data, ts0, ts1, full_q_lower.view_of()).is_some() {
+                score += 1200i64
+            } else if all_in_body && b_len.to_u64() >= full_q_len && bytes_find_ci(data, bs0, bs1, full_q_lower.view_of()).is_some() {
+                score += 650i64
+            }
+        }
+
+        // Exact filename/title match boost!
+        if all_in_title && exact_title_len_ok && bytes_find_ci(data, ts0, ts1, full_q_lower.view_of()).is_some() {
+            score += 2000i64
+        }
+
+        if top.len() < max_hits || score > min_score {
+            let (koff, klen) = session_key_span(data, entry, str_off)
+            topk_push_distinct(data, mut top, max_hits, doc_id, score, koff, klen, mut min_score)
+        }
+    }
+
+    let hits = finalize_top_hits(data, docs_off, str_off, top.view_of())
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000u64
+
+    QueryResponse {
+        query: move q_clean
+        kind: move eff_kind_label
+        elapsed_us
+        total_docs: doc_count
+        candidates: cand_count
+        hits: move hits
+    }
+}
+
+@overflow(wrap)
+priv fn ascii_upper_str(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        out.push_byte(if ch >= 'a' && ch <= 'z' { ch - 32u8 } else { ch })
+        i += 1u64
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? s.clone()
+}
+
+priv fn finalize_top_hits(
+    data: [u8],
+    docs_off: u64,
+    str_off: u64,
+    top: [ScoredDoc],
+) -> Vec<SearchHit> {
+    let take = top.len()
+    let hits = Vec.with_capacity<SearchHit>(take)
+    let i = 0u64
+    while i < take {
+        let sd = top[i]
+        let entry = docs_off + sd.doc_id.to_u64() * DOC_ENTRY_BYTES
+        let dk = data[entry]
+        let ts = read_i64_le(data, entry + 8u64)
+        let title = slice_str(data, str_off, read_u32_le(data, entry + 16u64), read_u32_le(data, entry + 20u64))
+        let subtitle = slice_str(data, str_off, read_u32_le(data, entry + 24u64), read_u32_le(data, entry + 28u64))
+        let target = slice_str(data, str_off, read_u32_le(data, entry + 32u64), read_u32_le(data, entry + 36u64))
+        let body = slice_str(data, str_off, read_u32_le(data, entry + 40u64), read_u32_le(data, entry + 44u64))
+        let snippet = if dk == KIND_FILE && body.is_empty() {
+            if subtitle.is_empty() {
+                title.clone()
+            } else if subtitle.ends_with("/") {
+                "${subtitle}${title}"
+            } else {
+                "${subtitle}/${title}"
+            }
+        } else {
+            move body
+        }
+        let (proto, session_id, cwd, path) = unpack_target(target)
+        let out_kind = if dk == KIND_OTHER_AGENT && proto.len() > 0u64 { proto.clone() } else { kind_name(dk) }
+        let out_badge = if dk == KIND_OTHER_AGENT && proto.len() > 0u64 { ascii_upper_str(proto) } else { kind_badge(dk) }
+        hits.push(SearchHit {
+            kind: move out_kind
+            badge: move out_badge
+            proto: move proto
+            session_id: move session_id
+            title: move title
+            subtitle: move subtitle
+            snippet: move snippet
+            target: move target
+            cwd: move cwd
+            path: move path
+            ts_sec: ts
+            score: sd.score
+        })
+        i += 1u64
+    }
+    hits
+}

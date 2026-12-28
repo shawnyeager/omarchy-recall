@@ -104,6 +104,32 @@ function basename(path) { return path.replace(/\/+$/, "").split("/").pop() }
 // A clipboard hit carries the full entry's size in `path`; its snippet may be cut short.
 function clipLength(hit) { return parseInt(hit.path, 10) || hit.snippet.length }
 
+// Matches any word of the query, longest first, or null when there is nothing worth marking.
+function queryPattern(query) {
+  const words = query.trim().split(/\s+/).filter(w => w.length > 1).sort((a, b) => b.length - a.length)
+  return words.length ? new RegExp("(" + words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")", "gi") : null
+}
+
+// Where the query first appears in the text: as a phrase, else its longest word, else 0.
+function matchOffset(text, query) {
+  const lower = text.toLowerCase()
+  const words = query.toLowerCase().trim().split(/\s+/).sort((a, b) => b.length - a.length)
+  for (const needle of [query.toLowerCase().trim()].concat(words)) {
+    const at = needle.length > 1 ? lower.indexOf(needle) : -1
+    if (at >= 0) return at
+  }
+  return 0
+}
+
+// `text` as StyledText with the words of the query colored.
+function highlight(text, query, color) {
+  const escape = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/\t/g, "    ").replace(/  /g, "&nbsp; ").replace(/\r?\n/g, "<br>")
+  const pattern = queryPattern(query)
+  if (!pattern) return escape(text)
+  return text.split(pattern).map((part, i) => i % 2 ? '<font color="' + color + '">' + escape(part) + "</font>" : escape(part)).join("")
+}
+
 function rowGlyph(hit) {
   if (!hit) return ""
   if (hit.liveSource === "hc") return "󰆍"

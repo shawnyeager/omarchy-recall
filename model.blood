@@ -20,6 +20,7 @@ pub struct DocRecord {
     pub subtitle: str
     pub target: str
     pub body: str
+    pub role: str = "" // "user" or "agent" when read from a transcript; not stored
 }
 
 @derive(std.Json)
@@ -46,6 +47,20 @@ pub struct QueryResponse {
     pub total_docs: u32
     pub candidates: u32
     pub hits: Vec<SearchHit>
+}
+
+@derive(std.Json)
+pub struct SessionMessage {
+    pub role: str
+    pub text: str
+}
+
+/// One message of a session in full, between its neighbors.
+@derive(std.Json)
+pub struct SessionView {
+    pub messages: Vec<SessionMessage>
+    pub matched: u32
+    pub truncated: bool
 }
 
 @derive(std.Json)

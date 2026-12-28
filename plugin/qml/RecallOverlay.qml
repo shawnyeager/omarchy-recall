@@ -62,12 +62,15 @@ Item {
   property string previewText: ""
   property string previewStatus: ""   // "", loading, ready, binary, empty or unreadable
   property bool previewTruncated: false
+  property var fullText: null         // { messages, matched }: a session message or clip re-read in full
 
   readonly property var currentHit: displayRows[selectedIndex] ?? null
   readonly property bool currentIsImage: Model.isImage(currentHit)
   readonly property bool currentIsDir: currentHit?.proto === "dir"
+  readonly property var previewMessages: fullText?.messages ?? [{ role: "", text: currentHit?.snippet ?? "" }]
+  readonly property int previewMatched: fullText?.matched ?? 0
   readonly property bool previewIsCode: previewStatus === "ready" || Model.isUrl(currentHit) || Model.isCommand(currentHit)
-  readonly property string previewBody: previewStatus === "ready" ? previewText : (currentHit?.snippet ?? "")
+  readonly property string previewBody: previewStatus === "ready" ? previewText : (previewMessages[previewMatched]?.text ?? "")
   // Shown in place of a body: i18n key under "preview.", or "".
   readonly property string previewNotice: currentIsDir ? "directory" : previewStatus === "ready" ? "" : previewStatus
   readonly property string tabSuggestion: Model.tabSuggestion(filterText, activeKind, agents)
@@ -357,6 +360,12 @@ Item {
     } else if (hit?.proto === "file" && !Model.isImage(hit)) {
       key = hit.path
       command = ["head", "-c", "8193", "--", hit.path]
+    } else if (hit?.kind === "clip" && Model.clipLength(hit) > hit.snippet.length) {
+      key = "clip:" + hit.session_id
+      command = [recallBin, "clip-get", hit.session_id]
+    } else if (hit && Model.isAgent(hit.kind) && !hit.liveOnly && hit.path) {
+      key = [hit.target, hit.ts_sec, hit.snippet].join("\n")
+      command = [recallBin, "show", hit.proto, hit.path, hit.session_id, String(hit.ts_sec), hit.snippet]
     }
     if (key === previewKey) return
     previewProc.running = false
@@ -364,9 +373,10 @@ Item {
     previewCommand = command
     previewText = ""
     previewTruncated = false
+    fullText = null
     const isBinary = command[0] === "head" && Model.isBinaryPath(key)
-    previewStatus = isBinary ? "binary" : key ? "loading" : ""
-    if (previewStatus === "loading") previewDelay.restart()
+    previewStatus = isBinary ? "binary" : key && command[0] !== recallBin ? "loading" : ""
+    if (key && !isBinary) previewDelay.restart()
     else previewDelay.stop()
   }
 
@@ -374,6 +384,16 @@ Item {
     if (previewCommand[0] === liveBin) {
       previewText = output.trim()
       previewStatus = previewText ? "ready" : ""   // falls back to the snippet
+      return
+    }
+    if (previewCommand[0] === recallBin) {   // the snippet stays up until this arrives, or if it fails
+      if (failed) return
+      const limit = 65536
+      const isClip = previewCommand[1] === "clip-get"
+      const view = isClip ? { messages: [{ role: "", text: output.slice(0, limit) }], matched: 0, truncated: output.length > limit }
+        : JSON.parse(output)
+      previewTruncated = view.truncated
+      fullText = view
       return
     }
     // One byte over the limit was requested, to tell whether there is more.

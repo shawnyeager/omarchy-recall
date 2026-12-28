@@ -1,10 +1,10 @@
 /// Zero-DOM streaming extractors for agent JSONL transcripts and Omarchy clipboard history.
 namespace recall
 
-priv const MAX_BODY_LEN: u64 = 1400
+/// Message text kept for search and display.
+pub const MAX_BODY_LEN: u64 = 65_536
 priv const MAX_TITLE_LEN: u64 = 180
 priv const MIN_LINE_LEN: u64 = 24
-priv const MAX_LINE_LEN: u64 = 262_144
 
 /// How one side of a conversation is recognised and read in a harness's JSONL.
 priv struct Role {
@@ -28,6 +28,7 @@ priv const TYPE_USER: str = r#""type":"user""#
 priv const TYPE_ASST: str = r#""type":"assistant""#
 priv const ROLE_USER: str = r#""role":"user""#
 priv const ROLE_ASST: str = r#""role":"assistant""#
+priv const USER_INPUT: str = r#""type":"USER_INPUT""#
 priv const TOOL_RESULT: str = r#""tool_result""#
 priv const SESSION_ID: str = r#""sessionId":"#
 
@@ -46,7 +47,7 @@ priv fn dialect(kind: u8) -> Dialect {
             id_keys: [r#""id":"#]
         }
         3 => Dialect { // Antigravity / T3 Code
-            roles: [Role { marks: [r#""type":"USER_INPUT""#, r#""type":"PLANNER_RESPONSE""#], fields: [CONTENT], slack: 1200 }]
+            roles: [Role { marks: [USER_INPUT, r#""type":"PLANNER_RESPONSE""#], fields: [CONTENT], slack: 1200 }]
             ts_key: r#""created_at":"#
         }
         7 => Dialect { // Grok CLI
@@ -64,6 +65,8 @@ priv fn dialect(kind: u8) -> Dialect {
         }
     }
 }
+
+priv fn is_user_mark(mark: str) -> bool { mark == ROLE_USER || mark == TYPE_USER || mark == USER_INPUT }
 
 /// Which agent a transcript belongs to, and where it lives.
 pub struct AgentSource {
@@ -98,7 +101,7 @@ pub fn parse_transcript(data: [u8], src: AgentSource, fallback_ts: i64) -> Vec<D
         let start = next
         let end = std.bytes.find_byte(data, start, n, '\n')
         next = end + 1
-        if end - start <= MIN_LINE_LEN || end - start >= MAX_LINE_LEN { continue }
+        if end - start <= MIN_LINE_LEN { continue }
 
         if need_cwd {
             if str_field(data, start, end, r#""cwd":"#, 200) is .Some(c) {
@@ -122,12 +125,13 @@ pub fn parse_transcript(data: [u8], src: AgentSource, fallback_ts: i64) -> Vec<D
 
         if (d.require.any { mark => !has(data, start, end, mark) }) { continue }
         for role in d.roles {
-            if !(role.marks.any { mark => has(data, start, end, mark) }) { continue }
+            let .Some(mark) = role.marks.find_index({ mark => has(data, start, end, mark) }) else { continue }
             if !role.skip.is_empty() && has(data, start, end, role.skip) { break }
             if first_field(data, start, end, role.fields, MAX_BODY_LEN + role.slack) is .Some(raw) {
                 if agent_doc(src.kind, fallback_ts, raw, subtitle, target) is .Some(doc) {
                     let ts = parse_iso_ts(str_field(data, start, end, d.ts_key, 32) ?? "")
                     if ts > 0 { doc.ts_sec = ts }
+                    doc.role = if is_user_mark(role.marks[mark]) { "user" } else { "agent" }
                     out.push(move doc)
                 }
             }
@@ -274,7 +278,7 @@ priv fn parse_hex4(data: [u8], pos: u64) -> u32 {
 /// (at most two in a row), collapses other whitespace, and stops at `max_out` bytes of valid UTF-8.
 @overflow(wrap)
 priv fn decode_preview(data: [u8], pos: u64, end: u64, max_out: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(max_out + 4)
+    let out = std.bytes.Bytes.with_capacity(std.num.min(max_out, end - pos) + 4)
     let i = pos
     let after_space = true
     let newlines = 0u64
@@ -410,7 +414,7 @@ pub fn clean_agent_text(raw: str) -> str {
 }
 
 /// Cut `s` to at most `max` bytes on a character boundary.
-priv fn truncate(s: str, max: u64) -> str {
+pub fn truncate(s: str, max: u64) -> str {
     s[0..(if s.len() > max { s.floor_char_boundary(max) } else { s.len() })].clone()
 }
 

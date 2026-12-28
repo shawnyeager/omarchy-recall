@@ -119,6 +119,15 @@ def clipboard_entry(entry_id):
     return output(RECALL, "clip-get", entry_id) if re.fullmatch(r"[0-9a-f]{16}", entry_id) else None
 
 
+def full_message(proto, item_id, path, snippet):
+    """The whole session message a search hit's snippet starts, or the snippet if it is gone."""
+    found = output(RECALL, "show", proto, path, item_id, "0", snippet) if path and snippet else None
+    if not found:
+        return snippet
+    view = json.loads(found)
+    return view["messages"][view["matched"]]["text"]
+
+
 def copy_clip(full, preview, expected_len):
     if full is not None:
         copy(full, preview)
@@ -357,7 +366,7 @@ def main(args):
         elif proto in ("file", "dir"):
             copy_text(path or payload, "Copied path")
         else:
-            copy_text(payload or path)
+            copy_text(full_message(proto, item_id, path, payload) or path)
     elif action == "terminal":
         spawn(TERMINAL, f"--dir={existing_dir(parent_if_file(cwd or path))}")
     elif action == "files":

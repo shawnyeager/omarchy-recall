@@ -4,6 +4,7 @@ import QtQuick.Shapes
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "RecallModel.js" as Model
 
 // The card: search header, grouped results beside a preview, and an action bar.
 BorderSurface {
@@ -58,11 +59,47 @@ BorderSurface {
     previewFlick.contentY = Math.max(0, Math.min(previewFlick.contentHeight - previewFlick.height, previewFlick.contentY + delta))
   }
 
+  // Start at the matched message, or further down when its first match would be out of sight.
+  function revealMatch() {
+    thread.forceLayout()
+    const item = messages.itemAt(app.previewMatched)
+    let y = 0
+    if (item && !app.previewIsCode) {
+      const text = item.modelData.text
+      ruler.text = text.slice(0, Model.matchOffset(text, app.filterText))
+      const depth = item.body.y + ruler.implicitHeight
+      y = item.y + (depth > previewFlick.height * 0.7 ? depth - previewFlick.height * 0.4 : 0)
+    }
+    previewFlick.contentY = 0
+    scrollPreview(y)
+  }
+
+  Connections {
+    target: card.app
+    function onPreviewMessagesChanged() { Qt.callLater(card.revealMatch) }
+    function onFilterTextChanged() { Qt.callLater(card.revealMatch) }
+    function onPreviewBodyChanged() { Qt.callLater(card.revealMatch) }
+  }
+
   component UiText: Text {
     textFormat: Text.PlainText
     color: card.foreground
     font.family: card.uiFont
     font.pixelSize: Style.font.body
+  }
+
+  component Prose: UiText {
+    width: previewFlick.width
+    font.pixelSize: Style.font.subtitle
+    lineHeight: 1.56
+    wrapMode: Text.Wrap
+  }
+
+  component TruncatedNote: UiText {
+    visible: card.app.previewTruncated
+    text: card.strings.t("preview.truncated").arg(card.app.fullText ? 64 : 8)
+    opacity: card.subtleOpacity
+    font.pixelSize: Style.font.caption
   }
 
   component Key: Keycap {
@@ -702,7 +739,7 @@ BorderSurface {
             id: previewFlick
             anchors.fill: parent
             boundsBehavior: Flickable.StopAtBounds
-            contentHeight: card.app.previewIsCode ? code.implicitHeight : prose.implicitHeight
+            contentHeight: card.app.previewIsCode ? code.implicitHeight : thread.implicitHeight
 
             WheelHandler {
               acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
@@ -710,16 +747,50 @@ BorderSurface {
               onWheel: function(event) { Util.wheelScroll(previewFlick, event, Style.space(64)) }
             }
 
-            UiText {
-              id: prose
+            Column {
+              id: thread
               visible: !card.app.previewIsCode
               width: previewFlick.width
-              text: card.app.previewBody
-              opacity: 0.92
-              font.pixelSize: Style.font.subtitle
-              lineHeight: 1.56
-              wrapMode: Text.Wrap
-              onTextChanged: previewFlick.contentY = 0
+              spacing: Style.space(18)
+
+              Repeater {
+                id: messages
+                model: card.app.previewMessages
+
+                Column {
+                  required property var modelData
+                  required property int index
+                  readonly property bool isMatch: index === card.app.previewMatched
+                  readonly property alias body: messageText
+                  width: thread.width
+                  spacing: Style.space(4)
+
+                  UiText {
+                    visible: parent.modelData.role !== ""
+                    text: parent.modelData.role === "user" ? card.strings.t("preview.you") : card.app.nameOf(card.hit?.kind ?? "")
+                    color: parent.isMatch ? card.selectedText : card.foreground
+                    opacity: parent.isMatch ? 1 : card.mutedOpacity
+                    font.pixelSize: Style.font.bodySmall
+                    font.weight: Font.DemiBold
+                  }
+
+                  Prose {
+                    id: messageText
+                    textFormat: parent.isMatch ? Text.StyledText : Text.PlainText
+                    text: parent.isMatch ? Model.highlight(parent.modelData.text, card.app.filterText, card.selectedText)
+                      : parent.modelData.text
+                    opacity: parent.isMatch ? 0.92 : card.mutedOpacity
+                  }
+                }
+              }
+
+              TruncatedNote {}
+            }
+
+            // Text up to the first match, laid out like the message to find how far down it is.
+            Prose {
+              id: ruler
+              visible: false
             }
 
             Column {
@@ -750,12 +821,7 @@ BorderSurface {
                 }
               }
 
-              UiText {
-                visible: card.app.previewTruncated
-                text: card.strings.t("preview.truncated")
-                opacity: card.subtleOpacity
-                font.pixelSize: Style.font.caption
-              }
+              TruncatedNote {}
             }
           }
 

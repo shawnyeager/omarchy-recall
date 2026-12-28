@@ -95,6 +95,16 @@ priv fn cmd_clip_get(home: str, hash: str) -> u8 needs { std.sys.Fs, std.sys.Env
     0
 }
 
+/// Print one message of a session in full, with its neighbors, as JSON.
+priv fn cmd_show(home: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, SqliteBridge } fails { std.sys.IoError } {
+    let (kind, _) = parse_kind_proto(args[0])
+    let ts_sec = (try std.num.parse_i64(args[3])).ok() ?? 0
+    let src = AgentSource { kind, id: args[0].clone(), label: "", path: args[1].clone(), home: home.clone() }
+    let .Some(view) = read_session(src, args[2], ts_sec, args[4]) else { return 1 }
+    write_line(std.json.encode(view))?
+    0
+}
+
 /// Answer `<kind>\t<limit>\t<query>` lines from stdin with one JSON response per line, keeping
 /// the index mapped between them. `RELOAD` remaps it and `QUIT` exits.
 priv fn cmd_serve(index_path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
@@ -131,6 +141,7 @@ Usage:
   recall serve
   recall stats [--json]
   recall agents [--json]
+  recall show <agent> <transcript> <session> <unix-time> <start of message>
   recall clip-get <hash>
   recall bench [text] [--kind ...] [--runs N]
 Options: --index <path>"
@@ -153,6 +164,8 @@ priv fn run(args: Vec<str>) -> u8
     let home = env_path("HOME") ?? "/tmp"
     let cache_dir = "${env_path("XDG_CACHE_HOME") ?? "${home}/.cache"}/omarchy-recall"
     let index_path = env_path("RECALL_INDEX") ?? "${cache_dir}/index.bin"
+    // Its last argument is message text, which must not be read as options.
+    if args.len() == 6 && args[0] == "show" { return cmd_show(home, args.view_of()[1..6])? }
     let json = false
     let full = false
     let kind = KIND_ALL

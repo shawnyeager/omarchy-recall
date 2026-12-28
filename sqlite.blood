@@ -13,7 +13,7 @@ priv fn take_text(mut r: std.bytes.Reader) -> Option<Option<str>> {
     .Some((try std.text.from_utf8_slice(r.take(len)?)).ok())
 }
 
-/// Decode the bridge's length-prefixed `(session, cwd, ts, text)` records. A record with invalid
+/// Decode the bridge's length-prefixed `(session, cwd, ts, role, text)` records. A record with invalid
 /// UTF-8 (SQLite allows lone surrogates) is skipped without losing the ones after it.
 pub fn decode_opencode_records(buf: [u8], src: AgentSource) -> Vec<DocRecord> {
     let out = Vec.new<DocRecord>()
@@ -22,11 +22,15 @@ pub fn decode_opencode_records(buf: [u8], src: AgentSource) -> Vec<DocRecord> {
         let .Some(sid) = take_text(mut r) else { break }
         let .Some(cwd) = take_text(mut r) else { break }
         let .Some(ts_sec) = r.i64_le() else { break }
+        let .Some(role) = take_text(mut r) else { break }
         let .Some(text) = take_text(mut r) else { break }
         let .Some(sid) = move sid else { continue }
         let .Some(cwd) = move cwd else { continue }
         let .Some(text) = move text else { continue }
-        if agent_doc(src.kind, ts_sec, text, src.subtitle(cwd), src.target(sid, cwd)) is .Some(doc) { out.push(move doc) }
+        if agent_doc(src.kind, ts_sec, text, src.subtitle(cwd), src.target(sid, cwd)) is .Some(doc) {
+            doc.role = match move role ?? "" { "user" => "user", "assistant" => "agent", _ => "" }
+            out.push(move doc)
+        }
     }
     out
 }

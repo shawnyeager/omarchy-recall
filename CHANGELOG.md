@@ -2,6 +2,18 @@
 
 All notable changes to Omarchy Recall are documented in this file.
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- Selecting a session shows the whole matching message between its neighbors, scrolled to the match, with your search words highlighted.
+- `omarchy-recall show` prints a session message with its neighbors as JSON.
+
+### Fixed
+- Search covers the first 64 KB of each message, up from 1,400 bytes. On the author's machine the old limit hid 63% of session text. The index is about 25% larger, and multi-word queries take up to twice as long (typically still under 1 ms).
+- Messages were skipped when their line in the transcript passed 256 KB (often a pasted image) or when a long system note came first.
+- "Copy Message" copies the whole message instead of the first 1,400 bytes.
+- Long clipboard entries are searchable and shown up to 64 KB, instead of stopping at 1,400 bytes without saying so.
+
 ## [0.2.1] - 2026-12-28
 
 ### Fixed

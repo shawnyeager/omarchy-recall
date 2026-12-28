@@ -4,6 +4,7 @@
 Super + Shift + R
   └─ Quickshell Overlay (plugin/qml/RecallOverlay.qml + RecallCard.qml + MenuPopover.qml)
        ├─ Persistent stdio daemon: `omarchy-recall serve`  (mmap'd RCL1 index, µs JSONL responses)
+       ├─ Message preview:         `omarchy-recall show`   (matched message + neighbors, re-read from the transcript)
        ├─ Live probe (parallel):   `omarchy-recall-live`   (Herdr + T3 SQLite + hc + Hyprland + catalog)
        └─ Action dispatcher:       `omarchy-recall-open`   (Herdr focus, T3 deep-link, omarchy-agent, clip-get)
 ```
@@ -40,16 +41,17 @@ Where Omarchy does not expose an upstream metadata registry or session-resume fl
 
 ## Benchmarks
 
-Measured with v0.2.0 on a 16-core Linux workstation against **137,165 indexed documents** (**1.75 GB** of raw transcripts, files, and clipboard history). Query times are the p50 of `omarchy-recall bench`:
+Measured with v0.3.0 on a 16-core Linux workstation against **137,448 indexed documents** (**1.75 GB** of raw transcripts, files, and clipboard history). Query times are the p50 of `omarchy-recall bench`:
 
 | Operation | Latency |
 |---|---|
-| Single-term query (`bloodshot`) | **75 µs** |
-| Scoped query (`@agy bloodshot`) | **104 µs** |
-| File-scoped query (`f:hyprland`) | **144 µs** |
-| Multi-term query (`omarchy theme`) | **440 µs** |
-| Empty query (everything / `grok:`) | **462 µs** / **349 µs** |
-| Incremental re-index | **107 ms** |
-| Full index build (1.75 GB raw → 91 MB index) | **158 ms** with files in the page cache, **745 ms** on the first run |
+| Single-term query (`bloodshot`) | **108 µs** |
+| Scoped query (`@agy bloodshot`) | **119 µs** |
+| File-scoped query (`f:hyprland`) | **145 µs** |
+| Multi-term query (`omarchy theme`) | **839 µs** |
+| Empty query (everything / `grok:`) | **305 µs** / **298 µs** |
+| Incremental re-index | **147 ms** |
+| Full index build (1.75 GB raw → 115 MB index) | **225 ms** with files in the page cache |
+| Full message for the preview (`omarchy-recall show`) | **1 ms** typical, **54 ms** for a 377 MB transcript |
 | Live agent discovery (`omarchy-recall-live`) | **36 ms** |
 | Action dispatch before the target app starts (`omarchy-recall-open`) | **27–43 ms**, mostly Python start-up |

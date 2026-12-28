@@ -161,6 +161,32 @@ priv fn run_job(job: ScanJob) -> Option<Vec<DocRecord>> needs { std.sys.Fs, Sqli
     .Some(move docs)
 }
 
+/// Messages shown on each side of the matched one, and how much of each.
+priv const NEIGHBORS: u64 = 3
+priv const NEIGHBOR_BYTES: u64 = 4000
+
+/// Re-read a session from disk and find the message starting with `snippet`, preferring the one
+/// sent at `ts_sec`. `.None` when the transcript or the message is gone.
+pub fn read_session(src: AgentSource, session_id: str, ts_sec: i64, snippet: str) -> Option<SessionView> needs { std.sys.Fs, SqliteBridge } {
+    let jobs = Vec.new<ScanJob>()
+    push_job(mut jobs, src.kind, src.id, src.label, src.path, src.home)
+    let docs = run_job(jobs.try_remove(0)?)?
+    if src.path.ends_with(".db") { // one database holds every session
+        docs.retain { d => unpack_target(d.target).1 == session_id }
+        docs.sort_by { a, b => a.ts_sec.cmp(b.ts_sec) }
+    }
+    let at = docs.find_index({ d => d.ts_sec == ts_sec && d.body.starts_with(snippet) })
+        ?? docs.find_index({ d => d.body.starts_with(snippet) })?
+    let first = if at > NEIGHBORS { at - NEIGHBORS } else { 0 }
+    let messages = Vec.new<SessionMessage>()
+    for i in first..std.num.min(at + NEIGHBORS + 1, docs.len()) {
+        let d = docs[i]
+        let text = if i == at || d.body.len() <= NEIGHBOR_BYTES { d.body.clone() } else { "${truncate(d.body, NEIGHBOR_BYTES)}…" }
+        messages.push(SessionMessage { role: d.role.clone(), text: move text })
+    }
+    .Some(SessionView { messages: move messages, matched: (at - first).to_u32(), truncated: docs[at].body.len() + 4 > MAX_BODY_LEN })
+}
+
 /// Files and directories are indexed by name and location only, never by content.
 priv fn file_doc(proto: str, title: str, parent: str, cwd: str, path: str, ts_sec: i64) -> DocRecord {
     let target = pack_target(TargetSpec { proto: proto.clone(), id: "", cwd: cwd.clone(), path: path.clone() })
@@ -214,22 +240,23 @@ priv fn scan_user_files(home: str) -> Vec<DocRecord> needs { std.sys.Fs, std.tas
     out
 }
 
-/// `history.jsonl` prompts carry no workspace; borrow it from the same session's rollout file.
-priv fn fill_codex_cwds(mut entries: Vec<CachedFile>, home: str) {
-    let cwds = Map.new<str, str>()
+/// `history.jsonl` prompts carry no workspace or transcript; borrow both from the same session's
+/// rollout file.
+priv fn fill_codex_targets(mut entries: Vec<CachedFile>, home: str) {
+    let rollouts = Map.new<str, (str, str)>()
     for e in entries {
         for d in e.docs {
             if d.kind != KIND_CODEX { continue }
-            let (_, sid, cwd, _) = unpack_target(d.target)
-            if !sid.is_empty() && !cwd.is_empty() { cwds.insert(move sid, move cwd) }
+            let (_, sid, cwd, path) = unpack_target(d.target)
+            if !sid.is_empty() && !cwd.is_empty() { rollouts.insert(move sid, (move cwd, move path)) }
         }
     }
     for e in mut entries {
         for d in mut e.docs {
             if d.kind != KIND_CODEX { continue }
-            let (proto, sid, cwd, path) = unpack_target(d.target)
+            let (proto, sid, cwd, _) = unpack_target(d.target)
             if !cwd.is_empty() { continue }
-            let .Some(found) = cwds.get_cloned(sid) else { continue }
+            let .Some((found, path)) = rollouts.get_cloned(sid) else { continue }
             d.subtitle = "Codex · ${shorten_home(found, home)}"
             d.target = pack_target(TargetSpec { proto: move proto, id: move sid, cwd: move found, path: move path })
         }
@@ -275,7 +302,7 @@ pub fn scan_all(home: str, cache_path: str, force_full: bool) -> ScanResult need
         // A cache that cannot be written only costs the next run time.
         if cache_misses > 0 { let _ = try save_transcript_cache(cache_path, entries.view_of()) }
 
-        fill_codex_cwds(mut entries, home)
+        fill_codex_targets(mut entries, home)
         let docs = Vec.new<DocRecord>()
         for e in move entries { docs.append_move(move e.docs) }
         docs.append_move(std.tasks.Task.join_ok(move files_task))

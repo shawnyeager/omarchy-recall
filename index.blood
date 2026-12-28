@@ -10,6 +10,7 @@ priv const DOC_ENTRY_BYTES: u64 = 48
 priv const TRIGRAM_ENTRY_BYTES: u64 = 12
 priv const NUM_BUCKETS: u64 = 256
 priv const CHUNK_DOCS: u64 = 2048
+priv const SNIPPET_BYTES: u64 = 1400 // of each hit's text sent with the results
 
 // Offsets of each `(offset, len)` string reference inside a doc entry.
 priv const TITLE: u64 = 16
@@ -640,7 +641,7 @@ priv fn to_hit(data: [u8], h: Header, doc: ScoredDoc) -> SearchHit {
     let title = field_str(data, h, entry, TITLE)
     let subtitle = field_str(data, h, entry, SUBTITLE)
     let target = field_str(data, h, entry, TARGET)
-    let snippet = field_str(data, h, entry, BODY)
+    let snippet = truncate(field_str(data, h, entry, BODY), SNIPPET_BYTES)
     if data[entry] == KIND_FILE && snippet.is_empty() {
         let slash = if subtitle.is_empty() || subtitle.ends_with("/") { "" } else { "/" }
         snippet = "${subtitle}${slash}${title}"

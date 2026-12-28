@@ -1,6 +1,6 @@
 # Maintainer: Shawn Yeager <shawn@shawnyeager.com>
 pkgname=omarchy-recall-bin
-pkgver=0.2.1
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Sub-millisecond local search across Omarchy AI agents, files, and clipboard powered by Blood'
 arch=('x86_64')

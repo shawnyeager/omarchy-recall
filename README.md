@@ -14,12 +14,12 @@ curl -fsSL https://raw.githubusercontent.com/shawnyeager/omarchy-recall/main/ins
 
 Installs `omarchy-recall`, `omarchy-recall-open`, and `omarchy-recall-live` to `~/.local/bin`, enables the Quickshell overlay plugin in `~/.config/omarchy/plugins/shawn.recall`, binds `Super + Shift + R` in `~/.config/hypr/bindings.lua`, builds your local index, and live-reloads Omarchy plugins with no shell restart.
 
-> Pin a version with `--version v0.2.1`, build locally with `./install.sh --from-local`, or use the [Arch package](docs/CONTRIBUTING.md#arch-linux). Remove anytime with `./uninstall.sh`.
+> Pin a version with `--version v0.3.0`, build locally with `./install.sh --from-local`, or use the [Arch package](docs/CONTRIBUTING.md#arch-linux). Remove anytime with `./uninstall.sh`.
 
 ## Highlights
 
 - **Live agents + history in one view** — Surfaces active Herdr panes, T3 Code threads (`Needs input` / `Running`), remote `hc` terminals, and standalone agent windows above past sessions from Claude Code, Grok, Codex, Antigravity, Cursor, OpenCode, Pi, Devin, Kilo, and more. Selecting a live session focuses that pane or thread instead of spawning duplicates.
-- **Native [Blood](https://github.com/anomalyco/bloodshot) engine** — Compiled AVX2 trigram index + in-process `libsqlite3` WAL reader searches **137k docs in 75–550 µs**, re-indexes incrementally in **107 ms**, and finds live agents in **36 ms**.
+- **Native [Blood](https://github.com/anomalyco/bloodshot) engine** — Compiled AVX2 trigram index + in-process `libsqlite3` WAL reader searches **137k docs in 105–950 µs**, re-indexes incrementally in **150 ms**, and finds live agents in **36 ms**.
 - **Zero-config Omarchy integration** — Inherits your live theme, animations, 50-language `Translations`, and RTL layout, and auto-discovers installed harnesses and icons straight from Omarchy's `.desktop` catalog.
 - **Fast keyboard flow** — Type `files:`, `claude:`, `opencode:`, `live:`, or `clip:` for instant scope chips; press `Tab` (footer previews the exact next scope) or `Ctrl+P` for the Scope Picker; hit `Ctrl+K` for contextual actions.
 

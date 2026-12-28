@@ -1,0 +1,108 @@
+/// Native in-process `libsqlite3` FFI service for reading OpenCode's `opencode.db`
+/// (both v1 `session`/`part` and v2 `session_v2`/`session_part`/`session_message`)
+/// with zero subprocess overhead and strict error propagation.
+namespace recall
+
+pub shareable extern service SqliteBridge {
+    fn export_opencode(path: [u8], mut out: [u8]) -> i64 = "recall_sqlite_export_opencode"
+}
+
+priv enum RecStr {
+    Ok(str)
+    BadUtf8
+    Truncated
+}
+
+/// Read one u32-length-prefixed UTF-8 string, distinguishing buffer truncation from
+/// invalid UTF-8 (e.g. SQLite lone surrogate) so one bad row never drops later sessions.
+priv fn read_rec_str(mut r: std.bytes.Reader) -> RecStr {
+    let .Some(n_u32) = r.u32_le() else { return .Truncated }
+    let n = n_u32.to_u64()
+    if n == 0u64 { return .Ok("") }
+    let .Some(slice) = r.take(n) else { return .Truncated }
+    match try std.text.from_utf8_slice(slice) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .BadUtf8
+    }
+}
+
+pub struct SqliteSourceSpec {
+    pub db_path: str
+    pub home: str
+    pub agent_id: str
+    pub label: str
+}
+
+/// Decode binary length-prefixed records exported by `recall_sqlite_export_opencode`
+/// into indexed `DocRecord` entries (pure Blood, testable without disk).
+pub fn decode_opencode_records(buf: [u8], spec: SqliteSourceSpec) -> Vec<DocRecord> {
+    let out = Vec.new<DocRecord>()
+    let r = std.bytes.Reader.new(buf)
+    while r.remaining() >= 20u64 {
+        let r_sid = read_rec_str(mut r)
+        if r_sid is .Truncated { break }
+        let r_cwd = read_rec_str(mut r)
+        if r_cwd is .Truncated { break }
+        let .Some(ts_sec) = r.i64_le() else { break }
+        let r_txt = read_rec_str(mut r)
+        if r_txt is .Truncated { break }
+
+        let .Ok(sid) = move r_sid else { continue }
+        let .Ok(cwd) = move r_cwd else { continue }
+        let .Ok(raw_text) = move r_txt else { continue }
+
+        let cleaned = clean_agent_text(raw_text)
+        if cleaned.len() < 8u64 { continue }
+        let body = cap_body(move cleaned)
+        let title = make_title(body)
+        if title.len() < 4u64 { continue }
+
+        let subtitle = if cwd.len() > 0u64 { "${spec.label} · ${shorten_home(cwd, spec.home)}" } else { spec.label.clone() }
+        let target = pack_target(TargetSpec {
+            proto: spec.agent_id.clone()
+            id: move sid
+            cwd: move cwd
+            path: spec.db_path.clone()
+        })
+        out.push(DocRecord {
+            kind: KIND_OTHER_AGENT
+            ts_sec
+            title: move title
+            subtitle: move subtitle
+            target: move target
+            body: move body
+        })
+    }
+    out
+}
+
+/// Read OpenCode / Kilo v1 & v2 sessions directly in-process via `libsqlite3`.
+/// Returns `.None` on open/lock/SQL/overflow errors so callers never cache a failure as empty.
+pub fn parse_opencode_sqlite(spec: SqliteSourceSpec) -> Option<Vec<DocRecord>> needs { SqliteBridge } {
+    let pb: [u8] = spec.db_path
+    let cap = 262144u64
+    let attempt = 0u32
+    while attempt < 3u32 {
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let rc = SqliteBridge.export_opencode(pb, mut buf.view_of_mut())
+        if rc == -1i64 {
+            return .None
+        }
+        if rc == 0i64 {
+            return .Some(Vec.new<DocRecord>())
+        }
+        if rc > 0i64 {
+            let written = rc.to_u64()
+            if written > buf.len() { return .None }
+            return .Some(decode_opencode_records(buf[0u64..written], spec))
+        }
+        let needed = (-rc).to_u64()
+        if needed == 0u64 || needed > 134_217_728u64 {
+            return .None
+        }
+        // Add 64 KiB headroom so live appends during WAL export fit on retry.
+        cap = std.num.min<u64>(needed + 65536u64, 134_217_728u64)
+        attempt += 1u32
+    }
+    .None
+}

@@ -1,0 +1,28 @@
+# Maintainer: Shawn Yeager <shawn@shawnyeager.com>
+pkgname=omarchy-recall-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Sub-millisecond local search across Omarchy AI agents, files, and clipboard powered by Blood'
+arch=('x86_64')
+url='https://github.com/shawnyeager/omarchy-recall'
+license=('MIT')
+depends=('sqlite' 'python' 'jq' 'wl-clipboard')
+optdepends=(
+  'herdr: live CLI agent pane focus and terminal previews'
+  'folio: open folders in Omarchy file manager'
+)
+provides=('omarchy-recall')
+conflicts=('omarchy-recall')
+source=("https://github.com/shawnyeager/omarchy-recall/releases/download/v${pkgver}/omarchy-recall-v${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  local stage="${srcdir}/omarchy-recall-v${pkgver}-linux-x86_64"
+  install -Dm755 "${stage}/bin/omarchy-recall" "${pkgdir}/usr/bin/omarchy-recall"
+  install -Dm755 "${stage}/bin/omarchy-recall-open" "${pkgdir}/usr/bin/omarchy-recall-open"
+  install -Dm755 "${stage}/bin/omarchy-recall-live" "${pkgdir}/usr/bin/omarchy-recall-live"
+
+  install -dm755 "${pkgdir}/usr/share/omarchy-recall/plugin"
+  cp -a "${stage}/plugin/." "${pkgdir}/usr/share/omarchy-recall/plugin/"
+  install -Dm644 "${stage}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

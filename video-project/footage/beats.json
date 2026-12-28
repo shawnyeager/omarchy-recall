@@ -1,0 +1,105 @@
+{
+  "width": 2560,
+  "height": 1440,
+  "captured_frames": 325,
+  "duration": 24.984,
+  "events": {
+    "desktop_open": 1.28,
+    "summon_recall": 2.382,
+    "live_step_1": 3.66,
+    "action_jump_live": 4.521,
+    "summon_2": 5.886,
+    "type_stripe": 6.319,
+    "quicklook_sql": 8.096,
+    "open_files_menu": 9.006,
+    "action_open_folio": 10.18,
+    "summon_3": 12.144,
+    "type_fil": 12.624,
+    "press_tab": 13.32,
+    "action_open_plain": 15.241,
+    "summon_4": 17.208,
+    "open_scopes": 17.633,
+    "select_opencode": 19.548,
+    "open_actions": 20.892,
+    "action_open_terminal": 23.395,
+    "footage_end": 24.857
+  },
+  "timeline": [
+    {
+      "name": "desktop_open",
+      "t": 1.28
+    },
+    {
+      "name": "summon_recall",
+      "t": 2.382
+    },
+    {
+      "name": "live_step_1",
+      "t": 3.66
+    },
+    {
+      "name": "action_jump_live",
+      "t": 4.521
+    },
+    {
+      "name": "summon_2",
+      "t": 5.886
+    },
+    {
+      "name": "type_stripe",
+      "t": 6.319
+    },
+    {
+      "name": "quicklook_sql",
+      "t": 8.096
+    },
+    {
+      "name": "open_files_menu",
+      "t": 9.006
+    },
+    {
+      "name": "action_open_folio",
+      "t": 10.18
+    },
+    {
+      "name": "summon_3",
+      "t": 12.144
+    },
+    {
+      "name": "type_fil",
+      "t": 12.624
+    },
+    {
+      "name": "press_tab",
+      "t": 13.32
+    },
+    {
+      "name": "action_open_plain",
+      "t": 15.241
+    },
+    {
+      "name": "summon_4",
+      "t": 17.208
+    },
+    {
+      "name": "open_scopes",
+      "t": 17.633
+    },
+    {
+      "name": "select_opencode",
+      "t": 19.548
+    },
+    {
+      "name": "open_actions",
+      "t": 20.892
+    },
+    {
+      "name": "action_open_terminal",
+      "t": 23.395
+    },
+    {
+      "name": "footage_end",
+      "t": 24.857
+    }
+  ]
+}

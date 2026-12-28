@@ -1,0 +1,434 @@
+/// Omarchy Recall: blistering-fast native Blood search engine across AI coding
+/// agent transcripts (Claude, Codex, Antigravity/T3), local files, and clipboard.
+namespace recall
+
+priv fn default_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/tmp"
+}
+
+priv fn default_cache_dir(home: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var("XDG_CACHE_HOME") ?? "${home}/.cache"
+}
+
+priv fn default_index_path(home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("RECALL_INDEX") is .Some(p) {
+        if p.len() > 0u64 { return move p }
+    }
+    let cache = default_cache_dir(home)
+    "${cache}/omarchy-recall/index.bin"
+}
+
+priv fn default_cache_path(home: str) -> str needs { std.sys.Env } {
+    let cache = default_cache_dir(home)
+    "${cache}/omarchy-recall/transcripts.bin"
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    let rem = width - s.len()
+    let i = 0u64
+    while i < rem {
+        out.push_byte(' ')
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn pad_left_u64(v: u64, width: u64) -> str {
+    let s = "${v}"
+    if s.len() >= width { return move s }
+    let out = std.bytes.Bytes.with_capacity(width)
+    let rem = width - s.len()
+    let i = 0u64
+    while i < rem {
+        out.push_byte(' ')
+        i += 1u64
+    }
+    out.push_str(s)
+    (try out.to_str()).ok() ?? move s
+}
+
+priv fn cmd_index(
+    home: str,
+    index_path: str,
+    cache_path: str,
+    force_full: bool,
+    json_out: bool,
+) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, SqliteBridge }
+    fails { std.sys.IoError }
+{
+    let t0 = std.sys.Clock.now()
+    let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+    if (try std.path.parent(index_path)) is .Ok(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    if (try std.path.parent(cache_path)) is .Ok(cparent) {
+        std.sys.Fs.make_dir_all(cparent)?
+    }
+    let scan = scan_all(home, cache_path, force_full)
+    let scan_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let report = build_and_write_index(
+        scan.docs.view_of(),
+        index_path,
+        scan.scanned_bytes,
+        t0,
+        now_sec,
+        scan_ms,
+        scan.cache_hits,
+        scan.cache_misses,
+    )?
+    if json_out {
+        write_line(std.json.encode(report))?
+    } else {
+        let mb_x10 = (report.scanned_bytes * 10u64) / 1_048_576u64
+        let idx_mb_x10 = (report.index_bytes * 10u64) / 1_048_576u64
+        let mb_s = if report.elapsed_ms > 0u64 {
+            (report.scanned_bytes * 1000u64) / (report.elapsed_ms * 1_048_576u64)
+        } else {
+            0u64
+        }
+        let mode = if force_full { "full" } else { "incremental" }
+        write_line("omarchy-recall: indexed ${report.total_docs} docs in ${report.elapsed_ms} ms (${mode}: scan=${report.scan_ms} ms, build=${report.build_ms} ms, ~${mb_s} MB/s)")?
+        write_line("  cache:   hits=${report.cache_hits} misses=${report.cache_misses}")?
+        write_line("  sources: claude=${report.claude_docs} codex=${report.codex_docs} agy=${report.agy_docs} other_agents=${report.other_agent_docs} files=${report.file_docs} clip=${report.clip_docs}")?
+        write_line("  corpus:  ${mb_x10 / 10u64}.${mb_x10 % 10u64} MB raw -> ${idx_mb_x10 / 10u64}.${idx_mb_x10 % 10u64} MB binary index (${report.trigrams} trigrams, ${report.postings} postings)")?
+        write_line("  saved:   ${report.index_path}")?
+    }
+    0u8
+}
+
+priv fn cmd_stats(index_path: str, json_out: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
+    let st = read_stats(mapped.view_of(), index_path)
+    close_read_map(move mapped)
+    if json_out {
+        write_line(std.json.encode(st))?
+    } else {
+        let idx_mb_x10 = (st.index_bytes * 10u64) / 1_048_576u64
+        write_line("index: ${st.index_path} (${idx_mb_x10 / 10u64}.${idx_mb_x10 % 10u64} MB, built in ${st.build_ms} ms)")?
+        write_line("docs:  ${st.total_docs} (claude=${st.claude_docs} codex=${st.codex_docs} agy=${st.agy_docs} other_agents=${st.other_agent_docs} files=${st.file_docs} clip=${st.clip_docs})")?
+        write_line("index: ${st.trigrams} unique trigrams")?
+    }
+    0u8
+}
+
+priv fn cmd_agents(index_path: str, json_out: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
+    let resp = read_agents(mapped.view_of())
+    close_read_map(move mapped)
+    if json_out {
+        write_line(std.json.encode(resp))?
+    } else {
+        for a in resp.agents {
+            write_line("  ${a.id}: ${a.sessions} sessions (${a.docs} docs)")?
+        }
+    }
+    0u8
+}
+
+/// Print exact untruncated UTF-8 bytes of the clipboard history item matching `hash_hex`
+/// straight to stdout in sub-millisecond time (replaces slow Python FNV-1a lookup).
+priv fn cmd_clip_get(home: str, hash_hex: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let clip_path = std.sys.Env.var("RECALL_CLIP_HISTORY") ?? "${home}/.local/state/omarchy/clipboard-history.json"
+    let .Ok(mapped) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(clip_path)) else {
+        return 1u8
+    }
+    let found = find_clipboard_by_hash(mapped.view_of(), hash_hex)
+    close_read_map(move mapped)
+    match move found {
+        .Some(raw) => {
+            if raw.len() > 0u64 {
+                std.sys.Stdio.write_out(raw.view_of())?
+            }
+            0u8
+        }
+        .None => 1u8
+    }
+}
+
+priv fn cmd_query(index_path: str, query: str, kind: u8, proto: str, limit: u64, json_out: bool) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
+    let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let resp = query_mapped_proto(mapped.view_of(), query, kind, proto, limit, now_sec)
+    close_read_map(move mapped)
+    if json_out {
+        write_line(std.json.encode(resp))?
+    } else {
+        let ms_whole = resp.elapsed_us / 1000u64
+        let ms_frac = (resp.elapsed_us % 1000u64) / 10u64
+        let pad = if ms_frac < 10u64 { "0" } else { "" }
+        write_line("${resp.hits.len()} hits (${resp.candidates} cands / ${resp.total_docs} docs) in ${ms_whole}.${pad}${ms_frac} ms")?
+        for h in resp.hits {
+            write_line("  [${h.badge}] ${h.title}")?
+            write_line("          ${h.subtitle}  |  ${h.snippet}")?
+        }
+    }
+    0u8
+}
+
+priv fn cmd_bench(index_path: str, query: str, kind: u8, proto: str, runs: u64) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let n_runs = if runs == 0u64 { 1u64 } else { runs }
+    let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
+    let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let times = Vec.with_capacity<u64>(n_runs)
+    let last_hits = 0u64
+    let last_cands = 0u32
+    let total_docs = 0u32
+    let i = 0u64
+    while i < n_runs {
+        let r = query_mapped_proto(mapped.view_of(), query, kind, proto, 25u64, now_sec)
+        times.push(r.elapsed_us)
+        last_hits = r.hits.len()
+        last_cands = r.candidates
+        total_docs = r.total_docs
+        i += 1u64
+    }
+    close_read_map(move mapped)
+    times.sort()
+    let min_us = times[0]
+    let p50_us = times[times.len() / 2u64]
+    let p95_us = times[(times.len() * 95u64) / 100u64]
+    let max_us = times[times.len() - 1u64]
+    write_line("bench \"${query}\" (${n_runs} runs over ${total_docs} docs -> ${last_cands} cands, ${last_hits} hits):")?
+    write_line("  min=${min_us} us  p50=${p50_us} us  p95=${p95_us} us  max=${max_us} us")?
+    0u8
+}
+
+priv fn cmd_bench_suite(index_path: str, runs: u64) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let n_runs = if runs == 0u64 { 100u64 } else { runs }
+    let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
+    defer close_read_map(move mapped)
+    let st = read_stats(mapped.view_of(), index_path)
+    let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+
+    let queries = [
+        "bloodshot",
+        "hyprland",
+        "omarchy theme",
+        "@claude omarchy",
+        "@agy bloodshot",
+        "f:hyprland",
+    ]
+
+    write_line("omarchy-recall bench-suite (${n_runs} runs each, ${st.total_docs} docs, ${st.trigrams} trigrams):")?
+    write_line("  query               cands   hits     min     p50     p95     max (us)")?
+    write_line("  ------------------ ------ ------ ------- ------- ------- -------")?
+
+    let times = Vec.with_capacity<u64>(n_runs)
+    for q in queries {
+        times.clear()
+        let last_hits = 0u64
+        let last_cands = 0u32
+        let i = 0u64
+        while i < n_runs {
+            let r = query_mapped(mapped.view_of(), q, KIND_ALL, 25u64, now_sec)
+            times.push(r.elapsed_us)
+            last_hits = r.hits.len()
+            last_cands = r.candidates
+            i += 1u64
+        }
+        times.sort()
+        let min_us = times[0]
+        let p50_us = times[times.len() / 2u64]
+        let p95_us = times[(times.len() * 95u64) / 100u64]
+        let max_us = times[times.len() - 1u64]
+
+        let col_q = pad_right(q, 18u64)
+        let col_c = pad_left_u64(last_cands.to_u64(), 6u64)
+        let col_h = pad_left_u64(last_hits, 6u64)
+        let col_min = pad_left_u64(min_us, 7u64)
+        let col_p50 = pad_left_u64(p50_us, 7u64)
+        let col_p95 = pad_left_u64(p95_us, 7u64)
+        let col_max = pad_left_u64(max_us, 7u64)
+        write_line("  ${col_q} ${col_c} ${col_h} ${col_min} ${col_p50} ${col_p95} ${col_max}")?
+    }
+
+    0u8
+}
+
+/// Persistent stdio JSONL server for Omarchy Quickshell: keeps index mmap'd, answers
+/// `<kind>\t<limit>\t<query>\n` lines in microseconds with zero spawn overhead!
+priv fn cmd_serve(index_path: str) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let line = std.bytes.Bytes.with_capacity(512u64)
+    while true {
+        buf.clear()
+        let read_res = try std.sys.Stdio.read_in(mut buf)
+        let .Ok(n) = read_res else {
+            close_read_map(move mapped)
+            return 0u8
+        }
+        if n == 0u64 { break }
+        let view = buf.view_of()
+        let i = 0u64
+        while i < n {
+            let ch = view[i]
+            if ch == '\n' {
+                let raw = (try line.to_str()).ok() ?? ""
+                line.clear()
+                let cmd = raw.trim()
+                if cmd == "QUIT" {
+                    close_read_map(move mapped)
+                    return 0u8
+                }
+                if cmd == "RELOAD" {
+                    close_read_map(move mapped)
+                    mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
+                    let wr = try write_line("{\"reloaded\":true}")
+                    if wr.is_err() {
+                        close_read_map(move mapped)
+                        return 0u8
+                    }
+                } else {
+                    let kind = KIND_ALL
+                    let proto = ""
+                    let limit = 25u64
+                    let q = cmd.clone()
+                    let parts = raw.split("\t")
+                    if parts.len() >= 3u64 {
+                        let (pk, pp) = parse_kind_proto(parts[0].trim())
+                        kind = pk
+                        proto = move pp
+                        limit = (try std.num.parse_u64(parts[1].trim())).ok() ?? 25u64
+                        q = parts[2].trim()
+                    } else if parts.len() == 2u64 {
+                        let (pk, pp) = parse_kind_proto(parts[0].trim())
+                        kind = pk
+                        proto = move pp
+                        limit = (try std.num.parse_u64(parts[1].trim())).ok() ?? 25u64
+                        q = ""
+                    }
+                    let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+                    let resp = query_mapped_proto(mapped.view_of(), q, kind, proto, limit, now_sec)
+                    let wr = try write_line(std.json.encode(resp))
+                    if wr.is_err() {
+                        close_read_map(move mapped)
+                        return 0u8
+                    }
+                }
+            } else if ch != '\r' {
+                line.push_byte(ch)
+            }
+            i += 1u64
+        }
+    }
+    close_read_map(move mapped)
+    0u8
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_line("omarchy-recall — instant native Blood search across AI agents, files, and clipboard")?
+    write_line("Usage:")?
+    write_line("  recall index [--full] [--json]")?
+    write_line("  recall query <text> [--kind all|agent|claude|codex|agy|file|clip] [--limit N] [--json]")?
+    write_line("  recall serve")?
+    write_line("  recall stats [--json]")?
+    write_line("  recall agents [--json]")?
+    write_line("  recall clip-get <hash16>")?
+    write_line("  recall bench <text> [--kind ...] [--runs N]")?
+    write_line("  recall bench-suite [--runs N]")?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, SqliteBridge } {
+        try {
+            let args = std.os.args()
+            if args.len() == 0u64 { return usage()? }
+            let home = default_home()
+            let index_path = default_index_path(home)
+            let cache_path = default_cache_path(home)
+            let cmd = args[0]
+
+            let json_out = false
+            let force_full = false
+            let kind = KIND_ALL
+            let proto = ""
+            let limit = 20u64
+            let runs = 100u64
+            let q_parts = Vec.new<str>()
+
+            let i = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--json" { json_out = true }
+                else if a == "--full" { force_full = true }
+                else if a == "--kind" && i + 1u64 < args.len() {
+                    i += 1u64
+                    let (pk, pp) = parse_kind_proto(args[i])
+                    kind = pk
+                    proto = move pp
+                }
+                else if a == "--limit" && i + 1u64 < args.len() { i += 1u64; limit = (try std.num.parse_u64(args[i])).ok() ?? 20u64 }
+                else if a == "--runs" && i + 1u64 < args.len() { i += 1u64; runs = (try std.num.parse_u64(args[i])).ok() ?? 100u64 }
+                else if a == "--index" && i + 1u64 < args.len() { i += 1u64; index_path = args[i].clone() }
+                else { q_parts.push(a.clone()) }
+                i += 1u64
+            }
+
+            if cmd == "index" { cmd_index(home, index_path, cache_path, force_full, json_out)? }
+            else if cmd == "stats" { cmd_stats(index_path, json_out)? }
+            else if cmd == "agents" { cmd_agents(index_path, json_out)? }
+            else if cmd == "clip-get" {
+                let hash_hex = if q_parts.len() > 0u64 { q_parts[0].trim() } else { "" }
+                cmd_clip_get(home, hash_hex)?
+            }
+            else if cmd == "serve" { cmd_serve(index_path)? }
+            else if cmd == "bench-suite" { cmd_bench_suite(index_path, runs)? }
+            else if cmd == "bench" {
+                let q = std.text.join(q_parts, " ")
+                cmd_bench(index_path, q, kind, proto, runs)?
+            }
+            else if cmd == "query" || cmd == "q" {
+                let q = std.text.join(q_parts, " ")
+                cmd_query(index_path, q, kind, proto, limit, json_out)?
+            }
+            else if cmd == "--help" || cmd == "-h" || cmd == "help" { usage()? }
+            else {
+                // Shorthand: `recall <query...>`
+                let all_q = Vec.new<str>()
+                all_q.push(cmd.clone())
+                for p in move q_parts { all_q.push(move p) }
+                let q = std.text.join(all_q, " ")
+                cmd_query(index_path, q, kind, proto, limit, json_out)?
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("recall error: ${e}")
+                1u8
+            }
+        }
+    }
+}

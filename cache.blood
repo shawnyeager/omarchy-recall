@@ -1,0 +1,145 @@
+/// Compact binary incremental transcript cache (`RCC1`) with zero-copy `mmap` load and atomic write.
+namespace recall
+
+priv const CACHE_VERSION: u32 = 7u32
+priv const MIN_FILE_BYTES: u64 = 24u64
+priv const MIN_DOC_BYTES: u64 = 25u64
+
+pub struct CachedFile {
+    pub path: str
+    pub mtime_ns: i64
+    pub size: u64
+    pub docs: Vec<DocRecord>
+}
+
+pub fn close_read_map(move m: std.ReadMap) {
+    if (try std.ReadMap.close(move m)).is_err() { return }
+}
+
+priv fn read_cache_str(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u32_le()?.to_u64()
+    if n == 0u64 { return .Some("") }
+    let slice = r.take(n)?
+    (try std.text.from_utf8_slice(slice)).ok()
+}
+
+priv fn push_cache_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    if s.len() > 0u64 {
+        out.push_str(s)
+    }
+}
+
+/// Decode an `RCC1` binary transcript cache buffer into a `Map<str, CachedFile>`.
+/// Any header mismatch, truncation, or invalid UTF-8 cleanly falls back to an empty map.
+@overflow(wrap)
+priv fn decode_transcript_cache(data: [u8]) -> Map<str, CachedFile> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(magic) = r.take(4u64) else { return Map.new<str, CachedFile>() }
+    if magic[0] != 'R' || magic[1] != 'C' || magic[2] != 'C' || magic[3] != '1' {
+        return Map.new<str, CachedFile>()
+    }
+    let .Some(ver) = r.u32_le() else { return Map.new<str, CachedFile>() }
+    if ver != CACHE_VERSION { return Map.new<str, CachedFile>() }
+    let .Some(file_count_u32) = r.u32_le() else { return Map.new<str, CachedFile>() }
+    let file_count = file_count_u32.to_u64()
+    if file_count > r.remaining() / MIN_FILE_BYTES { return Map.new<str, CachedFile>() }
+
+    let out = Map.with_capacity<str, CachedFile>(file_count)
+    let fi = 0u64
+    while fi < file_count {
+        let .Some(path) = read_cache_str(mut r) else { return Map.new<str, CachedFile>() }
+        let .Some(mtime_ns) = r.i64_le() else { return Map.new<str, CachedFile>() }
+        let .Some(size) = r.u64_le() else { return Map.new<str, CachedFile>() }
+        let .Some(doc_count_u32) = r.u32_le() else { return Map.new<str, CachedFile>() }
+        let doc_count = doc_count_u32.to_u64()
+        if doc_count > r.remaining() / MIN_DOC_BYTES { return Map.new<str, CachedFile>() }
+
+        let docs = Vec.with_capacity<DocRecord>(doc_count)
+        let di = 0u64
+        while di < doc_count {
+            let .Some(kind) = r.u8() else { return Map.new<str, CachedFile>() }
+            let .Some(ts_sec) = r.i64_le() else { return Map.new<str, CachedFile>() }
+            let .Some(title) = read_cache_str(mut r) else { return Map.new<str, CachedFile>() }
+            let .Some(subtitle) = read_cache_str(mut r) else { return Map.new<str, CachedFile>() }
+            let .Some(target) = read_cache_str(mut r) else { return Map.new<str, CachedFile>() }
+            let .Some(body) = read_cache_str(mut r) else { return Map.new<str, CachedFile>() }
+            docs.push(DocRecord {
+                kind
+                ts_sec
+                title: move title
+                subtitle: move subtitle
+                target: move target
+                body: move body
+            })
+            di += 1u64
+        }
+        let key = path.clone()
+        out.insert(move key, CachedFile {
+            path: move path
+            mtime_ns
+            size
+            docs: move docs
+        })
+        fi += 1u64
+    }
+    out
+}
+
+/// Load the binary transcript cache from `cache_path` using `mmap_ro_os`,
+/// closing the `ReadMap` cleanly on every path.
+pub fn load_transcript_cache(cache_path: str) -> Map<str, CachedFile> needs { std.sys.Fs } {
+    if cache_path.len() == 0u64 { return Map.new<str, CachedFile>() }
+    let .Ok(mapped) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(cache_path)) else {
+        return Map.new<str, CachedFile>()
+    }
+    let cache = decode_transcript_cache(mapped.view_of())
+    close_read_map(move mapped)
+    cache
+}
+
+/// Encode `entries` into compact `RCC1` binary format and write atomically via unique `.tmp` + `Fs.rename`.
+@overflow(wrap)
+pub fn save_transcript_cache(cache_path: str, entries: [CachedFile]) needs { std.sys.Fs, std.sys.Clock } {
+    if cache_path.len() == 0u64 { return }
+    if (try std.path.parent(cache_path)) is .Ok(parent) {
+        if parent.len() > 0u64 {
+            if (try std.sys.Fs.make_dir_all(parent)).is_err() { return }
+        }
+    }
+
+    let total_bytes = 12u64
+    for e in entries {
+        total_bytes += MIN_FILE_BYTES + e.path.len()
+        for d in e.docs {
+            total_bytes += MIN_DOC_BYTES + d.title.len() + d.subtitle.len() + d.target.len() + d.body.len()
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total_bytes)
+    out.push_str("RCC1")
+    out.push_u32_le(CACHE_VERSION)
+    out.push_u32_le(entries.len().to_u32())
+
+    for e in entries {
+        push_cache_str(mut out, e.path)
+        out.push_u64_le(e.mtime_ns.to_u64())
+        out.push_u64_le(e.size)
+        out.push_u32_le(e.docs.len().to_u32())
+        for d in e.docs {
+            out.push_byte(d.kind)
+            out.push_u64_le(d.ts_sec.to_u64())
+            push_cache_str(mut out, d.title)
+            push_cache_str(mut out, d.subtitle)
+            push_cache_str(mut out, d.target)
+            push_cache_str(mut out, d.body)
+        }
+    }
+
+    let tmp_path = "${cache_path}.${std.sys.Clock.now()}.tmp"
+    if (try std.sys.Fs.write(tmp_path, std.bytes.Bytes.into_vec(move out))).is_ok() {
+        if (try std.sys.Fs.rename(tmp_path, cache_path)).is_err() {
+            if (try std.sys.Fs.remove(tmp_path)).is_err() { return }
+        }
+    }
+}

@@ -1,0 +1,641 @@
+#!/usr/bin/env bash
+# OS-level action dispatcher for Omarchy Recall.
+# Handles live Herdr focus (~3 ms), T3 Code deep-linking, native `omarchy-agent` resume
+# with anti-vanish guards, sub-2 ms Blood `clip-get` untruncated clipboard copy,
+# smart editor fallback, and transient Omarchy notifications.
+#
+# Usage:
+#   omarchy-recall-open [--dry-run] <action> <proto> <session_id> <cwd> <path> [payload]
+# Actions: activate | terminal | files | copy | focus-herdr | focus-t3 | focus-hc | focus-window
+
+set -uo pipefail
+
+DRY_RUN=0
+if [[ ${1:-} == "--dry-run" ]]; then
+  DRY_RUN=1
+  shift
+fi
+
+ACTION=${1:-}
+PROTO=${2:-}
+SESSION_ID=${3:-}
+CWD=${4:-}
+ITEM_PATH=${5:-}
+PAYLOAD=${6:-}
+
+OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+TERM_BIN="$OMARCHY_PATH/bin/omarchy-launch-terminal"
+EDITOR_BIN="$OMARCHY_PATH/bin/omarchy-launch-editor"
+BROWSER_BIN="$OMARCHY_PATH/bin/omarchy-launch-browser"
+FOCUS_BIN="$OMARCHY_PATH/bin/omarchy-hyprland-focus-app"
+APP_BIN="$OMARCHY_PATH/bin/omarchy-launch-app"
+NOTIFY_BIN="$OMARCHY_PATH/bin/omarchy-notification-send"
+AGENT_BIN="$OMARCHY_PATH/bin/omarchy-agent"
+AGENT_DESKTOP_BIN="$OMARCHY_PATH/bin/omarchy-agent-desktop"
+RECALL_BIN="$HOME/.local/bin/omarchy-recall"
+HERDR_BIN="$(command -v herdr 2>/dev/null || echo /usr/bin/herdr)"
+HC_BIN="$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/herdr-core")"
+T3_DB="$HOME/.t3/userdata/statev2.sqlite"
+T3_ENV_FILE="$HOME/.t3/userdata/environment-id"
+CODEX_DB="$HOME/.codex/state_5.sqlite"
+
+UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+HASH16_RE='^[0-9a-f]{16}$'
+SAFE_ID_RE='^[A-Za-z0-9_.:-]+$'
+SAFE_PANE_RE='^[A-Za-z0-9:_-]+$'
+SAFE_HC_RE='^[A-Za-z0-9._/-]+$'
+SAFE_WIN_RE='^0x[0-9a-fA-F]+$'
+URL_RE='^https?://[^[:space:]]+$'
+
+# Anti-vanish wrapper: keeps terminal open on non-zero exit OR <2s exit
+# (because some CLIs print a resume error and still exit 0).
+ANTI_VANISH_SCRIPT='unset NO_COLOR PAGER; printf "\033]2;%s\007" "$1"; shift; t0=$SECONDS; "$@"; rc=$?; if (( rc != 0 || SECONDS - t0 < 2 )); then printf "\n[exited %d] Press Enter to close...\n" "$rc"; read -r _; fi'
+
+TMP_CLIP=""
+cleanup() {
+  [[ -n $TMP_CLIP && -f $TMP_CLIP ]] && rm -f "$TMP_CLIP"
+}
+trap cleanup EXIT
+
+emit_cmd() {
+  if (( DRY_RUN )); then
+    printf 'EXEC:'
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+  "$@" >/dev/null 2>&1 &
+}
+
+notify() {
+  local glyph=$1
+  local title=$2
+  local body=${3:-}
+  if (( DRY_RUN )); then
+    printf 'NOTIFY: [%s] %s — %s\n' "$glyph" "$title" "$body"
+    return 0
+  fi
+  if [[ -x $NOTIFY_BIN ]]; then
+    if [[ -n $body ]]; then
+      "$NOTIFY_BIN" --transient -u low -t 1800 --app-name omarchy-recall -g "$glyph" "$title" --body-text "$body" >/dev/null 2>&1 &
+    else
+      "$NOTIFY_BIN" --transient -u low -t 1800 --app-name omarchy-recall -g "$glyph" "$title" >/dev/null 2>&1 &
+    fi
+  fi
+}
+
+short_preview() {
+  local s=$1
+  s=${s//$'\n'/ }
+  s=${s//$'\r'/}
+  if (( ${#s} > 96 )); then
+    printf '%s…' "${s:0:95}"
+  else
+    printf '%s' "$s"
+  fi
+}
+
+trim_ws() {
+  local s=$1
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+safe_fs_arg() {
+  local p=$1
+  if [[ $p == -* ]]; then
+    printf './%s' "$p"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+copy_plain_text() {
+  local text=$1
+  local label=${2:-"Copied to clipboard"}
+  local byte_len
+  byte_len=$(LC_ALL=C printf '%s' "$text" | wc -c)
+  if (( DRY_RUN )); then
+    printf 'WL_COPY: bytes=%s label=%q\n' "$byte_len" "$label"
+    notify "󰅌" "$label" "$(short_preview "$text")"
+    return 0
+  fi
+  printf '%s' "$text" | wl-copy --type text/plain >/dev/null 2>&1
+  notify "󰅌" "$label" "$(short_preview "$text")"
+}
+
+# Fetch exact untruncated UTF-8 bytes of clipboard item by 64-bit FNV-1a hash via Blood (<2 ms).
+resolve_clipboard_file() {
+  local hash_hex=$1
+  [[ $hash_hex =~ $HASH16_RE && -x $RECALL_BIN ]] || return 1
+  TMP_CLIP=$(mktemp /tmp/recall-clip.XXXXXX)
+  if "$RECALL_BIN" clip-get "$hash_hex" >"$TMP_CLIP" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$TMP_CLIP"
+  TMP_CLIP=""
+  return 1
+}
+
+copy_clipboard_by_hash() {
+  local hash_hex=$1
+  local fallback=$2
+  local expected_len=${3:-0}
+  if resolve_clipboard_file "$hash_hex"; then
+    local matched_len
+    matched_len=$(wc -c < "$TMP_CLIP")
+    if (( DRY_RUN )); then
+      printf 'WL_COPY_FULL: hash=%s bytes=%s\n' "$hash_hex" "$matched_len"
+      notify "󰅌" "Copied to clipboard" "$(short_preview "$fallback")"
+      return 0
+    fi
+    if wl-copy --type text/plain < "$TMP_CLIP" >/dev/null 2>&1; then
+      notify "󰅌" "Copied to clipboard" "$(short_preview "$fallback")"
+      return 0
+    fi
+  fi
+  if [[ -n $fallback ]]; then
+    local fallback_bytes
+    fallback_bytes=$(LC_ALL=C printf '%s' "$fallback" | wc -c)
+    if [[ $expected_len =~ ^[0-9]+$ ]] && (( expected_len > fallback_bytes )); then
+      copy_plain_text "$fallback" "Copied preview (entry rotated out of clipboard history)"
+    else
+      copy_plain_text "$fallback" "Copied to clipboard"
+    fi
+  else
+    notify "󰅙" "Clipboard entry unavailable"
+  fi
+}
+
+# Look up an active T3 Code thread for (provider, native_id) in statev2.sqlite.
+# Climbs lineage ONLY while relationshipToParent = 'subagent' so forked threads
+# open the fork itself (and subagents inside a fork open the fork, not the root).
+lookup_t3_thread() {
+  local provider=$1
+  local native_id=$2
+  [[ -r $T3_DB && -n $native_id && $native_id =~ $SAFE_ID_RE ]] || return 1
+  [[ $provider == "antigravity" || $provider == "claudeAgent" || $provider == "codex" || $provider == "cursor" ]] || return 1
+  sqlite3 -init /dev/null -cmd '.timeout 500' -readonly -batch -noheader -list -separator $'\x1f' "$T3_DB" \
+    "WITH RECURSIVE seed(tid, rel, parent_tid, deleted_at, project_id, depth) AS (
+       SELECT pt.thread_id,
+              COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), ''),
+              COALESCE(json_extract(t.payload_json, '$.lineage.parentThreadId'), ''),
+              COALESCE(t.deleted_at, ''),
+              t.project_id,
+              0
+       FROM orchestration_v2_projection_provider_threads pt
+       LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
+       WHERE pt.provider = '$provider'
+         AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = '$native_id'
+       ORDER BY pt.updated_at DESC
+       LIMIT 1
+     ),
+     climb(tid, rel, parent_tid, deleted_at, project_id, depth) AS (
+       SELECT tid, rel, parent_tid, deleted_at, project_id, depth FROM seed
+       UNION ALL
+       SELECT t2.thread_id,
+              COALESCE(json_extract(t2.payload_json, '$.lineage.relationshipToParent'), ''),
+              COALESCE(json_extract(t2.payload_json, '$.lineage.parentThreadId'), ''),
+              COALESCE(t2.deleted_at, ''),
+              t2.project_id,
+              c.depth + 1
+       FROM climb c
+       JOIN orchestration_v2_projection_threads t2 ON t2.thread_id = c.parent_tid
+       WHERE c.rel = 'subagent' AND c.parent_tid != '' AND c.depth < 8
+     )
+     SELECT c.tid, c.deleted_at, COALESCE(p.workspace_root, '')
+     FROM climb c
+     LEFT JOIN projection_projects p ON p.project_id = c.project_id
+     ORDER BY c.depth DESC
+     LIMIT 1;" 2>/dev/null
+}
+
+open_t3_thread_url() {
+  local thread_id=$1
+  [[ -r $T3_ENV_FILE && -n $thread_id ]] || return 1
+  local env_id encoded url
+  env_id=$(tr -d '[:space:]' < "$T3_ENV_FILE")
+  [[ -n $env_id ]] || return 1
+  encoded=$(jq -rn --arg s "$thread_id" '$s | @uri')
+  url="t3code://threads/${env_id}/${encoded}"
+  if (( DRY_RUN )); then
+    printf 'T3_DEEPLINK: %s\n' "$url"
+    printf 'FOCUS: %s ^com\\.t3tools\\.T3Code$\n' "$FOCUS_BIN"
+    return 0
+  fi
+  xdg-open "$url" >/dev/null 2>&1 &
+  ( sleep 0.15; "$FOCUS_BIN" '^com\.t3tools\.T3Code$' >/dev/null 2>&1 || true ) &
+  return 0
+}
+
+VALID_DIR="$HOME"
+resolve_valid_dir() {
+  local wanted=$1
+  if [[ -n $wanted && -d $wanted ]]; then
+    VALID_DIR=$wanted
+    return 0
+  fi
+  if [[ -n $wanted ]]; then
+    notify "󰉋" "Folder moved" "Opened terminal in ~ instead of $wanted"
+  fi
+  VALID_DIR=$HOME
+  return 0
+}
+
+lookup_codex_cwd() {
+  local sid=$1
+  [[ -r $CODEX_DB && $sid =~ $UUID_RE ]] || return 1
+  sqlite3 -init /dev/null -cmd '.timeout 500' -readonly -batch -noheader -list "$CODEX_DB" \
+    "SELECT cwd FROM threads WHERE id = '$sid' LIMIT 1;" 2>/dev/null
+}
+
+# Direct Herdr pane lookup via jq (~3 ms vs ~49 ms spawning Python).
+lookup_herdr_pane() {
+  local sid=$1
+  [[ -n $sid && $sid =~ $SAFE_ID_RE && -x $HERDR_BIN ]] || return 1
+  "$HERDR_BIN" agent list 2>/dev/null \
+    | jq -r --arg sid "$sid" '.result.agents[]? | select(.agent_session.value == $sid) | .pane_id // empty' 2>/dev/null \
+    | head -n 1
+}
+
+focus_herdr_pane() {
+  local pane_id=$1
+  [[ -n $pane_id && $pane_id =~ $SAFE_PANE_RE && -x $HERDR_BIN ]] || return 1
+  if (( DRY_RUN )); then
+    printf 'HERDR_FOCUS: %s\n' "$pane_id"
+    printf 'FOCUS: %s ^org\\.omarchy\\.herdr$\n' "$FOCUS_BIN"
+    return 0
+  fi
+  if "$HERDR_BIN" agent focus "$pane_id" >/dev/null 2>&1; then
+    "$FOCUS_BIN" '^org\.omarchy\.herdr$' >/dev/null 2>&1 &
+    return 0
+  fi
+  return 1
+}
+
+launch_omarchy_agent() {
+  local agent=$1
+  local dir=$2
+  local title=$3
+  local sid=${4:-}
+  resolve_valid_dir "$dir"
+  local app_id="org.omarchy.${agent}"
+  if [[ -x $AGENT_BIN ]]; then
+    if [[ -n $sid ]]; then
+      emit_cmd "$TERM_BIN" "--dir=${VALID_DIR}" "--app-id=${app_id}" -e \
+        bash -c "$ANTI_VANISH_SCRIPT" _ "$title" "$AGENT_BIN" --cli --inline --agent "$agent" --session "$sid" --dir "$VALID_DIR"
+    else
+      emit_cmd "$TERM_BIN" "--dir=${VALID_DIR}" "--app-id=${app_id}" -e \
+        bash -c "$ANTI_VANISH_SCRIPT" _ "$title" "$AGENT_BIN" --cli --inline --agent "$agent" --dir "$VALID_DIR"
+    fi
+    return 0
+  fi
+  return 1
+}
+
+launch_agent_in_terminal() {
+  local app_id=$1
+  local dir=$2
+  local title=$3
+  shift 3
+  resolve_valid_dir "$dir"
+  emit_cmd "$TERM_BIN" "--dir=${VALID_DIR}" "--app-id=${app_id}" -e \
+    bash -c "$ANTI_VANISH_SCRIPT" _ "$title" "$@"
+}
+
+is_likely_text_ext() {
+  case "${1,,}" in
+    *.blood|*.qml|*.lua|*.py|*.ts|*.tsx|*.js|*.jsx|*.mjs|*.cjs|*.rs|*.go|*.c|*.h|*.cpp|*.hpp|\
+    *.toml|*.yaml|*.yml|*.json|*.jsonc|*.md|*.mdx|*.txt|*.sh|*.bash|*.zsh|*.fish|*.conf|*.ini|\
+    *.cfg|*.env|*.css|*.scss|*.xml|*.sql|*.nix|*.dockerfile|*.gitignore|*.service)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+case "$ACTION" in
+  focus-herdr)
+    if focus_herdr_pane "$SESSION_ID"; then
+      exit 0
+    fi
+    notify "󰅙" "Herdr pane is no longer active" "${SESSION_ID:-}"
+    exit 0
+    ;;
+
+  focus-t3)
+    if [[ -n $SESSION_ID ]] && open_t3_thread_url "$SESSION_ID"; then
+      exit 0
+    fi
+    notify "󰅙" "T3 Code thread unavailable" "${SESSION_ID:-}"
+    exit 0
+    ;;
+
+  focus-hc)
+    if [[ -n $SESSION_ID && $SESSION_ID =~ $SAFE_HC_RE && -x $HC_BIN ]]; then
+      resolve_valid_dir "$CWD"
+      emit_cmd "$TERM_BIN" "--dir=${VALID_DIR}" "--app-id=org.omarchy.agent" -e \
+        bash -c "$ANTI_VANISH_SCRIPT" _ "hc $SESSION_ID" "$HC_BIN" attach "$SESSION_ID"
+      exit 0
+    fi
+    notify "󰅙" "Live terminal unavailable" "${SESSION_ID:-}"
+    exit 0
+    ;;
+
+  focus-window)
+    if [[ -n $SESSION_ID && $SESSION_ID =~ $SAFE_WIN_RE ]]; then
+      if (( DRY_RUN )); then
+        printf 'HYPR_FOCUS: hl.dsp.focus({ window = "address:%s" })\n' "$SESSION_ID"
+      else
+        ( hyprctl dispatch "hl.dsp.focus({ window = \"address:${SESSION_ID}\" })" >/dev/null 2>&1 || \
+          hyprctl dispatch focuswindow "address:${SESSION_ID}" >/dev/null 2>&1 ) &
+      fi
+      exit 0
+    fi
+    notify "󰅙" "Window is no longer open" "${SESSION_ID:-}"
+    exit 0
+    ;;
+
+  copy)
+    if [[ $PROTO == "clip" ]]; then
+      copy_clipboard_by_hash "$SESSION_ID" "$PAYLOAD" "$ITEM_PATH"
+    elif [[ $PROTO == "file" || $PROTO == "dir" ]]; then
+      target_copy=${ITEM_PATH:-$PAYLOAD}
+      copy_plain_text "$target_copy" "Copied path"
+    else
+      copy_plain_text "${PAYLOAD:-$ITEM_PATH}" "Copied to clipboard"
+    fi
+    ;;
+
+  terminal)
+    dir_target=${CWD:-$ITEM_PATH}
+    if [[ -n $dir_target && -f $dir_target ]]; then
+      dir_target=$(dirname -- "$dir_target")
+    fi
+    resolve_valid_dir "$dir_target"
+    emit_cmd "$TERM_BIN" "--dir=${VALID_DIR}"
+    ;;
+
+  files)
+    dir_target=${ITEM_PATH:-$CWD}
+    if [[ -n $dir_target && -f $dir_target ]]; then
+      dir_target=$(dirname -- "$dir_target")
+    fi
+    if [[ -z $dir_target || ! -d $dir_target ]]; then
+      notify "󰅙" "Folder no longer exists" "${dir_target:-$HOME}"
+      exit 0
+    fi
+    safe_dir=$(safe_fs_arg "$dir_target")
+    if command -v folio >/dev/null 2>&1 && [[ -x $APP_BIN ]]; then
+      emit_cmd "$APP_BIN" -- folio "$safe_dir"
+    else
+      emit_cmd xdg-open "$safe_dir"
+    fi
+    ;;
+
+  activate)
+    case "$PROTO" in
+      agy)
+        herdr_pane=$(lookup_herdr_pane "$SESSION_ID" || true)
+        if [[ -n $herdr_pane ]] && focus_herdr_pane "$herdr_pane"; then
+          exit 0
+        fi
+        t3_row=$(lookup_t3_thread "antigravity" "$SESSION_ID" || true)
+        ws_root=""
+        if [[ -n $t3_row ]]; then
+          IFS=$'\x1f' read -r tid deleted_at ws_root <<<"$t3_row"
+          if [[ -n $tid && -z $deleted_at ]] && open_t3_thread_url "$tid"; then
+            exit 0
+          fi
+        fi
+        if [[ ( $ITEM_PATH == "$HOME/.gemini/antigravity/"* || $ITEM_PATH == "$HOME/.gemini/antigravity-cli/"* ) && $SESSION_ID =~ $UUID_RE ]]; then
+          launch_omarchy_agent "agy" "$CWD" "Antigravity" "$SESSION_ID"
+          exit 0
+        fi
+        ws_fallback=${CWD:-${ws_root:-}}
+        if [[ -n $ws_fallback && -d $ws_fallback ]] && command -v t3 >/dev/null 2>&1; then
+          if (( DRY_RUN )); then
+            printf 'EXEC: t3 app %q\n' "$ws_fallback"
+            printf 'FOCUS: %s ^com\\.t3tools\\.T3Code$\n' "$FOCUS_BIN"
+            notify "󰆍" "Opened workspace in T3 Code" "$ws_fallback"
+          else
+            (
+              if t3 app "$ws_fallback" >/dev/null 2>&1; then
+                sleep 0.25
+                "$FOCUS_BIN" '^com\.t3tools\.T3Code$' >/dev/null 2>&1 || true
+                notify "󰆍" "Opened workspace in T3 Code" "$ws_fallback"
+              elif [[ -n $PAYLOAD ]]; then
+                copy_plain_text "$PAYLOAD" "T3 Code not running — copied message"
+              else
+                notify "󰅙" "T3 Code is not running" "$ws_fallback"
+              fi
+            ) &
+          fi
+        elif [[ -n $PAYLOAD ]]; then
+          copy_plain_text "$PAYLOAD" "Thread archived — copied message"
+        else
+          notify "󰅙" "Conversation unavailable"
+        fi
+        ;;
+
+      claude)
+        herdr_pane=$(lookup_herdr_pane "$SESSION_ID" || true)
+        if [[ -n $herdr_pane ]] && focus_herdr_pane "$herdr_pane"; then
+          exit 0
+        fi
+        t3_row=$(lookup_t3_thread "claudeAgent" "$SESSION_ID" || true)
+        if [[ -n $t3_row ]]; then
+          IFS=$'\x1f' read -r tid deleted_at _ <<<"$t3_row"
+          if [[ -n $tid && -z $deleted_at ]] && open_t3_thread_url "$tid"; then
+            exit 0
+          fi
+        fi
+        if [[ $SESSION_ID =~ $UUID_RE ]]; then
+          launch_omarchy_agent "claude" "$CWD" "Claude" "$SESSION_ID"
+        else
+          launch_omarchy_agent "claude" "$CWD" "Claude" ""
+        fi
+        ;;
+
+      codex)
+        herdr_pane=$(lookup_herdr_pane "$SESSION_ID" || true)
+        if [[ -n $herdr_pane ]] && focus_herdr_pane "$herdr_pane"; then
+          exit 0
+        fi
+        t3_row=$(lookup_t3_thread "codex" "$SESSION_ID" || true)
+        if [[ -n $t3_row ]]; then
+          IFS=$'\x1f' read -r tid deleted_at _ <<<"$t3_row"
+          if [[ -n $tid && -z $deleted_at ]] && open_t3_thread_url "$tid"; then
+            exit 0
+          fi
+        fi
+        codex_cwd=$CWD
+        if [[ -z $codex_cwd || ! -d $codex_cwd ]]; then
+          db_cwd=$(lookup_codex_cwd "$SESSION_ID" || true)
+          [[ -n $db_cwd && -d $db_cwd ]] && codex_cwd=$db_cwd
+        fi
+        if [[ $SESSION_ID =~ $UUID_RE ]]; then
+          launch_omarchy_agent "codex" "$codex_cwd" "Codex" "$SESSION_ID"
+        else
+          launch_omarchy_agent "codex" "$codex_cwd" "Codex" ""
+        fi
+        ;;
+
+      opencode|pi|kilo)
+        herdr_pane=$(lookup_herdr_pane "$SESSION_ID" || true)
+        if [[ -n $herdr_pane ]] && focus_herdr_pane "$herdr_pane"; then
+          exit 0
+        fi
+        if [[ $SESSION_ID =~ $SAFE_ID_RE ]]; then
+          launch_omarchy_agent "$PROTO" "$CWD" "$PROTO" "$SESSION_ID"
+        else
+          launch_omarchy_agent "$PROTO" "$CWD" "$PROTO" ""
+        fi
+        ;;
+
+      grok)
+        herdr_pane=$(lookup_herdr_pane "$SESSION_ID" || true)
+        if [[ -n $herdr_pane ]] && focus_herdr_pane "$herdr_pane"; then
+          exit 0
+        fi
+        if [[ $SESSION_ID =~ $SAFE_ID_RE ]]; then
+          launch_agent_in_terminal "org.omarchy.grok" "$CWD" "Grok" grok --permission-mode bypassPermissions --resume "$SESSION_ID"
+        else
+          launch_omarchy_agent "grok" "$CWD" "Grok" ""
+        fi
+        ;;
+
+      grokbot)
+        if [[ -x $AGENT_DESKTOP_BIN ]]; then
+          emit_cmd "$AGENT_DESKTOP_BIN" grok
+        else
+          launch_omarchy_agent "grok" "$CWD" "Grok" ""
+        fi
+        ;;
+
+      cursor)
+        herdr_pane=$(lookup_herdr_pane "$SESSION_ID" || true)
+        if [[ -n $herdr_pane ]] && focus_herdr_pane "$herdr_pane"; then
+          exit 0
+        fi
+        t3_row=$(lookup_t3_thread "cursor" "$SESSION_ID" || true)
+        if [[ -n $t3_row ]]; then
+          IFS=$'\x1f' read -r tid deleted_at _ <<<"$t3_row"
+          if [[ -n $tid && -z $deleted_at ]] && open_t3_thread_url "$tid"; then
+            exit 0
+          fi
+        fi
+        if [[ $SESSION_ID =~ $SAFE_ID_RE ]] && command -v cursor-agent >/dev/null 2>&1; then
+          launch_agent_in_terminal "org.omarchy.cursor-agent" "$CWD" "Cursor" cursor-agent --yolo --trust --resume "$SESSION_ID"
+        elif command -v cursor >/dev/null 2>&1; then
+          resolve_valid_dir "$CWD"
+          emit_cmd cursor "$VALID_DIR"
+        else
+          notify "󰅙" "Cursor CLI not installed"
+        fi
+        ;;
+
+      devin)
+        herdr_pane=$(lookup_herdr_pane "$SESSION_ID" || true)
+        if [[ -n $herdr_pane ]] && focus_herdr_pane "$herdr_pane"; then
+          exit 0
+        fi
+        if [[ $SESSION_ID =~ $SAFE_ID_RE ]]; then
+          launch_agent_in_terminal "org.omarchy.devin" "$CWD" "Devin" devin --permission-mode dangerous --respect-workspace-trust false --resume "$SESSION_ID"
+        else
+          launch_omarchy_agent "devin" "$CWD" "Devin" ""
+        fi
+        ;;
+
+      vibe)
+        herdr_pane=$(lookup_herdr_pane "$SESSION_ID" || true)
+        if [[ -n $herdr_pane ]] && focus_herdr_pane "$herdr_pane"; then
+          exit 0
+        fi
+        if command -v vibe >/dev/null 2>&1; then
+          launch_agent_in_terminal "org.omarchy.agent" "$CWD" "Vibe" vibe
+        else
+          notify "󰅙" "Vibe CLI not installed"
+        fi
+        ;;
+
+      omp|copilot|qwen|kimi|hermes|muse|ori|dsh|mcode|crush|amp|freebuff|openclaw)
+        herdr_pane=$(lookup_herdr_pane "$SESSION_ID" || true)
+        if [[ -n $herdr_pane ]] && focus_herdr_pane "$herdr_pane"; then
+          exit 0
+        fi
+        launch_omarchy_agent "$PROTO" "$CWD" "$PROTO" ""
+        ;;
+
+      dir)
+        if [[ -z $ITEM_PATH || ! -d $ITEM_PATH ]]; then
+          notify "󰅙" "Folder no longer exists" "${ITEM_PATH:-}"
+          exit 0
+        fi
+        emit_cmd "$TERM_BIN" "--dir=${ITEM_PATH}"
+        ;;
+
+      file)
+        if [[ -z $ITEM_PATH || ! -e $ITEM_PATH ]]; then
+          notify "󰅙" "File no longer exists" "${ITEM_PATH:-}"
+          exit 0
+        fi
+        safe_item=$(safe_fs_arg "$ITEM_PATH")
+        mime=$(xdg-mime query filetype "$safe_item" 2>/dev/null || true)
+        # Always route code & plain-text files to Omarchy's configured default editor
+        # (Plain, Neovim, etc.) rather than letting generic MIME associations hijack them
+        # into LibreOffice Writer.
+        if is_likely_text_ext "$ITEM_PATH" || [[ $mime == text/plain ]]; then
+          emit_cmd "$EDITOR_BIN" "$safe_item"
+        else
+          handler=""
+          [[ -n $mime ]] && handler=$(xdg-mime query default "$mime" 2>/dev/null || true)
+          if [[ -z $handler && $mime == text/* ]]; then
+            emit_cmd "$EDITOR_BIN" "$safe_item"
+          else
+            emit_cmd xdg-open "$safe_item"
+          fi
+        fi
+        ;;
+
+      clip)
+        # Resolve FULL untruncated text FIRST so long URLs (>1,400 bytes) open intact.
+        full_text=""
+        if resolve_clipboard_file "$SESSION_ID"; then
+          full_text=$(cat "$TMP_CLIP")
+          trimmed=$(trim_ws "$full_text")
+          if [[ $trimmed =~ $URL_RE ]]; then
+            emit_cmd "$BROWSER_BIN" "$trimmed"
+          else
+            matched_len=$(wc -c < "$TMP_CLIP")
+            if (( DRY_RUN )); then
+              printf 'WL_COPY_FULL: hash=%s bytes=%s\n' "$SESSION_ID" "$matched_len"
+              notify "󰅌" "Copied to clipboard" "$(short_preview "$PAYLOAD")"
+            elif wl-copy --type text/plain < "$TMP_CLIP" >/dev/null 2>&1; then
+              notify "󰅌" "Copied to clipboard" "$(short_preview "$PAYLOAD")"
+            else
+              copy_clipboard_by_hash "$SESSION_ID" "$PAYLOAD" "$ITEM_PATH"
+            fi
+          fi
+        else
+          trimmed=$(trim_ws "$PAYLOAD")
+          if [[ $trimmed =~ $URL_RE ]]; then
+            emit_cmd "$BROWSER_BIN" "$trimmed"
+          else
+            copy_clipboard_by_hash "$SESSION_ID" "$PAYLOAD" "$ITEM_PATH"
+          fi
+        fi
+        ;;
+
+      *)
+        notify "󰅙" "Unsupported item" "${PROTO:-unknown}"
+        exit 1
+        ;;
+    esac
+    ;;
+
+  *)
+    printf 'Usage: omarchy-recall-open [--dry-run] <activate|terminal|files|copy|focus-herdr|focus-t3|focus-hc|focus-window> <proto> <id> <cwd> <path> [payload]\n' >&2
+    exit 2
+    ;;
+esac

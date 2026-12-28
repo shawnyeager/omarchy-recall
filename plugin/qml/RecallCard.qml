@@ -5,43 +5,32 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// Omarchy-native Recall overlay card:
-// - Split 44/56 grouped results + Quick Look preview stage
-// - Tactile keycap affordances (Tab Filter, Ctrl+P Scopes, Enter Primary, Ctrl+K Actions)
-// - Live inline Tab-to-scope autocomplete + scrollable Scope & Actions popovers
+// The card: search header, grouped results beside a preview, and an action bar.
 BorderSurface {
   id: card
 
-  required property var controller
+  required property var app
   required property var strings
+  readonly property var hit: app.currentHit
 
   readonly property color background: Commons.Color.menu.background
   readonly property color foreground: Commons.Color.menu.text
-  readonly property color borderColor: Commons.Color.menu.border
   readonly property color selectedBackground: Commons.Color.menu.selectedBackground
   readonly property color selectedText: Commons.Color.menu.selectedText
-  readonly property color selectedBorder: Commons.Color.menu.selectedBorder
-  readonly property var selectedBorderSpec: Border.surfaceSpec("menu", "selected-border", selectedBorder, 0)
-  readonly property real rowReservedBorderLeft: Border.left(selectedBorderSpec)
-  readonly property real rowReservedBorderRight: Border.right(selectedBorderSpec)
+  readonly property var selectedBorderSpec: Border.surfaceSpec("menu", "selected-border", Commons.Color.menu.selectedBorder, 0)
   readonly property int cornerRadius: Style.cornerRadius
-  readonly property bool isLight: Util.luminance(card.background) >= 0.5
-  readonly property bool rtl: Commons.I18n.rightToLeft
+  readonly property bool isLight: Util.luminance(background) >= 0.5
+  // The selected background may be translucent, so judge it as painted over the card.
+  readonly property bool isSelectionLight: Util.luminance(Qt.tint(background, selectedBackground)) >= 0.5
+  readonly property int elideEnd: Commons.I18n.rightToLeft ? Text.ElideLeft : Text.ElideRight
 
   readonly property string uiFont: Qt.font({ family: "Inter Variable" }).family === "Inter Variable"
-    ? "Inter Variable"
-    : Style.font.proseFamily
+    ? "Inter Variable" : Style.font.proseFamily
   readonly property string monoFont: Style.font.menuFamily
 
-  readonly property color hairlineColor: Util.alpha(card.foreground, isLight ? 0.14 : 0.09)
-  readonly property color subtleTint: Util.alpha(card.foreground, isLight ? 0.04 : 0.024)
-  readonly property color previewSurfaceColor: Qt.tint(card.background, card.subtleTint)
-  readonly property color codeWellFill: isLight ? Util.alpha(card.foreground, 0.055) : Util.alpha(card.background, 0.62)
-  readonly property color codeWellBorder: Util.alpha(card.foreground, isLight ? 0.13 : 0.08)
-  readonly property color tileFillIdle: Util.alpha(card.foreground, isLight ? 0.08 : 0.06)
-  readonly property color keycapFill: Util.alpha(card.foreground, isLight ? 0.075 : 0.065)
-  readonly property color keycapBorder: Util.alpha(card.foreground, isLight ? 0.17 : 0.14)
-  readonly property color popoverSurface: isLight ? Qt.lighter(card.background, 1.02) : Qt.lighter(card.background, 1.35)
+  readonly property color hairlineColor: ink(0.14, 0.09)
+  readonly property color subtleTint: ink(0.04, 0.024)
+  readonly property color tileFill: ink(0.08, 0.06)
   readonly property real mutedOpacity: isLight ? 0.62 : 0.50
   readonly property real subtleOpacity: isLight ? 0.56 : 0.44
 
@@ -52,142 +41,152 @@ BorderSurface {
 
   readonly property alias searchInput: filterInput
   readonly property alias listView: resultList
-  readonly property alias previewFlickable: previewFlick
   readonly property alias pointerMoveGate: pointerGate
 
   shadowSection: "menu"
-  radius: card.cornerRadius
-  color: card.background
+  radius: cornerRadius
+  color: background
   fillGradient: Commons.Color.menu.backgroundGradient
-  borderSpec: Border.surfaceSpec("menu", "border", card.borderColor, Math.max(1, Style.space(2)))
+  borderSpec: Border.surfaceSpec("menu", "border", Commons.Color.menu.border, Math.max(1, Style.space(2)))
   padding: 0
 
-  function liveStatusColor(status) {
-    if (status === "waiting") return Commons.Color.urgent
-    if (status === "running") return card.selectedText
-    return Util.alpha(card.foreground, card.isLight ? 0.58 : 0.52)
+  // Text and accent colors at an alpha for light and for dark themes.
+  function ink(light, dark) { return Util.alpha(foreground, isLight ? light : dark) }
+  function accent(light, dark) { return Util.alpha(selectedText, isLight ? light : dark) }
+
+  function scrollPreview(delta) {
+    previewFlick.contentY = Math.max(0, Math.min(previewFlick.contentHeight - previewFlick.height, previewFlick.contentY + delta))
   }
 
   component UiText: Text {
     textFormat: Text.PlainText
     color: card.foreground
     font.family: card.uiFont
+    font.pixelSize: Style.font.body
   }
 
-  component MonoText: Text {
-    textFormat: Text.PlainText
-    color: card.foreground
-    font.family: card.monoFont
+  component Key: Keycap {
+    theme: card
+    anchors.verticalCenter: parent.verticalCenter
   }
 
-  component Keycap: CornerRectangle {
-    id: kbd
-    property string label: ""
-    property bool accented: false
+  component Icon: KindIcon { theme: card }
 
-    implicitWidth: Math.max(Style.space(20), kbdText.implicitWidth + Style.space(10))
-    implicitHeight: Math.max(Style.space(20), Style.font.caption + Style.space(8))
-    width: implicitWidth
-    height: implicitHeight
-    radius: Math.min(card.cornerRadius, Style.space(4))
-    color: kbd.accented ? Util.alpha(card.selectedText, card.isLight ? 0.18 : 0.16) : card.keycapFill
+  component Hairline: Rectangle {
+    height: Style.normalBorderWidth
+    color: card.hairlineColor
+  }
+
+  component Dot: Rectangle {
+    width: Style.space(7)
+    height: width
+    radius: width / 2
+  }
+
+  // A clickable row of content that hands focus back to the search field.
+  component Pill: CornerRectangle {
+    id: pill
+    default property alias content: pillRow.data
+    readonly property alias hovered: pillMouse.containsMouse
+    property int padding: Style.space(14)
+    signal clicked()
+
+    anchors.verticalCenter: parent.verticalCenter
+    width: pillRow.implicitWidth + padding
+    height: Math.max(Style.space(28), Style.font.body + Style.space(14))
+    radius: Math.min(card.cornerRadius, Style.space(6))
     border.width: Style.normalBorderWidth
-    border.color: kbd.accented ? Util.alpha(card.selectedText, card.isLight ? 0.36 : 0.32) : card.keycapBorder
 
-    MonoText {
-      id: kbdText
+    Row {
+      id: pillRow
       anchors.centerIn: parent
-      text: kbd.label
-      color: kbd.accented ? card.selectedText : card.foreground
-      opacity: kbd.accented ? 0.95 : (card.isLight ? 0.72 : 0.66)
-      font.pixelSize: Style.font.caption
-      font.weight: Font.Medium
+      spacing: Style.space(6)
+    }
+
+    MouseArea {
+      id: pillMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: {
+        pill.clicked()
+        filterInput.forceActiveFocus()
+      }
+    }
+  }
+
+  // A key and what it does, in the action bar.
+  component Cue: Pill {
+    id: cue
+    property alias keyLabel: cueKey.label
+    property alias text: cueText.text
+    property alias textVisible: cueText.visible
+    property bool active: false
+
+    padding: 0
+    height: cueKey.height
+    color: "transparent"
+    border.width: 0
+
+    Key {
+      id: cueKey
+      accented: cue.active
+    }
+
+    UiText {
+      id: cueText
+      anchors.verticalCenter: parent.verticalCenter
+      color: cue.active ? card.selectedText : card.foreground
+      opacity: cue.hovered || cue.active ? 0.88 : card.mutedOpacity
+      font.pixelSize: Style.font.bodySmall
     }
   }
 
   component LiveBadge: Row {
-    id: lb
-    property string status: ""
-    property string label: ""
-    property bool compact: true
-    readonly property color tint: card.liveStatusColor(lb.status)
+    id: badge
+    property var item: null
+    readonly property string status: item?.liveStatus ?? ""
+    readonly property color tint: status === "waiting" ? Commons.Color.urgent
+      : status === "running" ? card.selectedText : card.ink(0.58, 0.52)
+    visible: status !== ""
     spacing: Style.space(5)
 
-    Rectangle {
+    Dot {
       anchors.verticalCenter: parent.verticalCenter
       width: Style.space(6)
-      height: Style.space(6)
-      radius: Style.space(3)
-      color: lb.status === "live" ? "transparent" : lb.tint
-      border.width: lb.status === "live" ? Math.max(1, Style.normalBorderWidth) : 0
-      border.color: lb.tint
+      color: badge.status === "live" ? "transparent" : badge.tint
+      border.width: badge.status === "live" ? Math.max(1, Style.normalBorderWidth) : 0
+      border.color: badge.tint
     }
 
     UiText {
       anchors.verticalCenter: parent.verticalCenter
-      text: lb.label
-      color: lb.tint
-      font.pixelSize: lb.compact ? Style.font.caption : Style.font.bodySmall
-      font.weight: (lb.status === "waiting" || lb.status === "running") ? Font.DemiBold : Font.Medium
+      text: badge.item?.liveLabel ?? ""
+      color: badge.tint
+      font.pixelSize: Style.font.caption
+      font.weight: badge.status === "waiting" || badge.status === "running" ? Font.DemiBold : Font.Medium
     }
   }
 
-  component PreviewAction: Button {
-    foreground: card.foreground
-    accent: card.selectedText
-    fontFamily: card.uiFont
-    fontSize: Style.font.body
-    iconSize: Style.font.iconSmall
+  // Softens a scrolling edge while there is `overflow` pixels of content beyond it.
+  component EdgeFade: Rectangle {
+    property bool atTop: false
+    property color tint: card.background
+    property real overflow: 0
+    height: Style.space(24)
+    opacity: Math.max(0, Math.min(1, overflow / height))
+    gradient: Gradient {
+      GradientStop { position: atTop ? 0 : 1; color: tint }
+      GradientStop { position: atTop ? 1 : 0; color: Util.alpha(tint, 0) }
+    }
   }
 
-  component PrimaryAction: BorderSurface {
-    id: pbtn
-    property string text: ""
-    property string keyHint: "↵"
-    signal clicked()
-
-    implicitWidth: pRow.implicitWidth + Style.space(18) + Border.left(borderSpec) + Border.right(borderSpec)
-    implicitHeight: Math.max(Style.space(28), pRow.implicitHeight + Style.space(8))
-    radius: Math.min(card.cornerRadius, Style.space(6))
-    color: pMouse.pressed
-      ? Style.pressedFillFor(card.selectedText, card.selectedText)
-      : (pMouse.containsMouse ? Util.alpha(card.selectedText, card.isLight ? 0.22 : 0.20) : card.selectedBackground)
-    fillGradient: !pMouse.pressed && !pMouse.containsMouse ? Commons.Color.menu.selectedBackgroundGradient : null
-    borderSpec: card.selectedBorderSpec
-
-    Behavior on color { ColorAnimation { duration: Style.duration(100) } }
-    scale: pMouse.pressed ? 0.97 : 1
-    Behavior on scale {
-      NumberAnimation { duration: Style.duration(140); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
-    }
-
-    Row {
-      id: pRow
-      anchors.centerIn: parent
-      spacing: Style.space(7)
-
-      UiText {
-        anchors.verticalCenter: parent.verticalCenter
-        text: pbtn.text
-        color: card.selectedText
-        font.pixelSize: Style.font.body
-        font.weight: Font.DemiBold
-      }
-
-      Keycap {
-        anchors.verticalCenter: parent.verticalCenter
-        label: pbtn.keyHint
-        accented: true
-      }
-    }
-
-    MouseArea {
-      id: pMouse
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onClicked: pbtn.clicked()
-    }
+  component PreviewArea: Item {
+    anchors.fill: parent
+    anchors.leftMargin: Style.space(22)
+    anchors.rightMargin: Style.space(22)
+    anchors.topMargin: previewIdentity.height + Style.space(16)
+    anchors.bottomMargin: Style.space(12)
   }
 
   PointerMoveGate {
@@ -198,7 +197,7 @@ BorderSurface {
   MouseArea {
     anchors.fill: parent
     onClicked: {
-      card.controller.dismissPopovers()
+      card.app.menu = ""
       filterInput.forceActiveFocus()
     }
   }
@@ -206,18 +205,7 @@ BorderSurface {
   Item {
     id: keyCatcher
     anchors.fill: parent
-
-    Keys.onPressed: function(event) {
-      if (card.controller.handleKey(event)) event.accepted = true
-    }
-  }
-
-  Connections {
-    target: card.controller
-    function onFilterTextChanged() {
-      if (filterInput.text !== card.controller.filterText)
-        filterInput.text = card.controller.filterText
-    }
+    Keys.onPressed: function(event) { if (card.app.handleKey(event)) event.accepted = true }
   }
 
   Column {
@@ -226,13 +214,9 @@ BorderSurface {
     anchors.rightMargin: card.contentRightInset
     anchors.bottomMargin: card.contentBottomInset
     anchors.leftMargin: card.contentLeftInset
-    spacing: 0
 
-    // ------------------------------------------------------------------
-    // Search header
-    // ------------------------------------------------------------------
+    // ---- Search header ----------------------------------------------------
     Item {
-      id: headerBar
       width: parent.width
       height: card.headerHeight
 
@@ -244,11 +228,12 @@ BorderSurface {
         spacing: Style.space(10)
 
         Item {
+          id: logo
+          readonly property bool active: card.app.filterText !== "" || card.app.activeKind !== "all"
           width: Style.space(18)
           height: Style.space(18)
           anchors.verticalCenter: parent.verticalCenter
-          LayoutMirroring.enabled: false
-          opacity: (card.controller.filterText || card.controller.activeKind !== "all") ? 0.94 : Math.max(0.72, card.subtleOpacity)
+          opacity: active ? 0.94 : 0.72
 
           Shape {
             width: 18
@@ -263,7 +248,7 @@ BorderSurface {
               strokeWidth: -1
               strokeColor: "transparent"
               fillRule: ShapePath.OddEvenFill
-              fillColor: (card.controller.filterText || card.controller.activeKind !== "all") ? card.selectedText : card.foreground
+              fillColor: logo.active ? card.selectedText : card.foreground
               PathSvg {
                 path: "M9 1C13.418 1 17 4.582 17 9C17 13.418 13.418 17 9 17C4.582 17 1 13.418 1 9V3C1 1.895 1.895 1 3 1ZM8 3V8H4V10H10V3Z"
               }
@@ -271,108 +256,57 @@ BorderSurface {
           }
         }
 
-        CornerRectangle {
-          id: activeChip
-          visible: card.controller.activeKind !== "all"
-          anchors.verticalCenter: parent.verticalCenter
+        Pill {
+          id: scopeChip
+          visible: card.app.activeKind !== "all"
           height: Math.max(Style.space(26), Style.font.body + Style.space(12))
-          width: scopeChipRow.implicitWidth + Style.space(16)
-          radius: Math.min(card.cornerRadius, Style.space(6))
-          color: activeChipMouse.containsMouse
-            ? Util.alpha(card.selectedText, card.isLight ? 0.22 : 0.20)
-            : Util.alpha(card.selectedText, card.isLight ? 0.16 : 0.14)
-          border.width: Style.normalBorderWidth
-          border.color: Util.alpha(card.selectedText, activeChipMouse.containsMouse ? 0.48 : (card.isLight ? 0.34 : 0.28))
+          padding: Style.space(16)
+          color: hovered ? card.accent(0.22, 0.20) : card.accent(0.16, 0.14)
+          border.color: hovered ? card.accent(0.48, 0.48) : card.accent(0.34, 0.28)
+          onClicked: card.app.setKind("all")
 
-          readonly property string chipSvg: card.controller.scopeIconUrl(card.controller.activeKind, card.isLight)
-
-          Row {
-            id: scopeChipRow
-            anchors.centerIn: parent
-            spacing: Style.space(6)
-
-            Rectangle {
-              visible: card.controller.activeKind === "live"
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(7)
-              height: Style.space(7)
-              radius: Style.space(4)
-              color: (card.controller.liveCounts && card.controller.liveCounts.waiting > 0)
-                ? Commons.Color.urgent
-                : card.selectedText
-            }
-
-            Image {
-              visible: activeChip.chipSvg.length > 0
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(13)
-              height: Style.space(13)
-              sourceSize.width: Math.ceil(width * Screen.devicePixelRatio)
-              sourceSize.height: Math.ceil(height * Screen.devicePixelRatio)
-              source: activeChip.chipSvg
-              fillMode: Image.PreserveAspectFit
-              asynchronous: true
-              cache: true
-              smooth: true
-            }
-
-            OpticalGlyph {
-              visible: activeChip.chipSvg.length === 0 && card.controller.activeKind !== "live"
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(13)
-              height: Style.space(13)
-              text: card.controller.scopeGlyph(card.controller.activeKind)
-              fontFamily: card.monoFont
-              fontSize: Style.font.iconSmall
-              paintedSize: Style.font.iconSmall
-              color: card.selectedText
-            }
-
-            UiText {
-              anchors.verticalCenter: parent.verticalCenter
-              text: card.controller.scopeDisplayName(card.controller.activeKind)
-              color: card.selectedText
-              font.pixelSize: Style.font.body
-              font.weight: Font.DemiBold
-            }
-
-            // Pure geometric close mark so optical vertical alignment never depends on font baseline metrics.
-            Item {
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(10)
-              height: Style.space(10)
-              opacity: activeChipMouse.containsMouse ? 0.98 : 0.70
-
-              Rectangle {
-                anchors.centerIn: parent
-                width: Style.space(9)
-                height: Math.max(1.4, Style.space(1.4))
-                radius: height / 2
-                color: card.selectedText
-                rotation: 45
-                antialiasing: true
-              }
-
-              Rectangle {
-                anchors.centerIn: parent
-                width: Style.space(9)
-                height: Math.max(1.4, Style.space(1.4))
-                radius: height / 2
-                color: card.selectedText
-                rotation: -45
-                antialiasing: true
-              }
-            }
+          Dot {
+            visible: card.app.activeKind === "live"
+            anchors.verticalCenter: parent.verticalCenter
+            color: card.app.liveWaiting ? Commons.Color.urgent : card.selectedText
           }
 
-          MouseArea {
-            id: activeChipMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              card.controller.setKind("all")
-              filterInput.forceActiveFocus()
+          Icon {
+            visible: card.app.activeKind !== "live"
+            anchors.verticalCenter: parent.verticalCenter
+            size: Style.space(13)
+            url: card.app.agentIconUrl(card.app.activeKind, card.isLight)
+            glyph: card.app.scopeItems.find(s => s.id === card.app.activeKind)?.glyph ?? "󰍉"
+            fontSize: Style.font.iconSmall
+            color: card.selectedText
+          }
+
+          UiText {
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.app.nameOf(card.app.activeKind)
+            color: card.selectedText
+            font.weight: Font.DemiBold
+          }
+
+          // Drawn, not typed, so it stays centered whatever the font.
+          Item {
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(10)
+            height: Style.space(10)
+            opacity: scopeChip.hovered ? 0.98 : 0.70
+
+            Repeater {
+              model: [45, -45]
+              Rectangle {
+                required property int modelData
+                anchors.centerIn: parent
+                width: Style.space(9)
+                height: Math.max(1.4, Style.space(1.4))
+                radius: height / 2
+                color: card.selectedText
+                rotation: modelData
+                antialiasing: true
+              }
             }
           }
         }
@@ -390,21 +324,18 @@ BorderSurface {
         font.family: card.uiFont
         font.pixelSize: Style.font.heading
         font.weight: Font.Normal
-        onTextChanged: if (text !== card.controller.filterText) card.controller.setFilter(text)
+        onTextChanged: if (text !== card.app.filterText) card.app.setFilter(text)
       }
 
       UiText {
         anchors.fill: filterInput
         verticalAlignment: Text.AlignVCenter
-        visible: !card.controller.filterText && !filterInput.preeditText
-        text: card.controller.activeKind === "all"
-          ? card.strings.t("search.placeholder")
-          : card.strings.t("search.placeholderScoped").arg(card.controller.scopeDisplayName(card.controller.activeKind))
-        color: card.foreground
+        visible: !card.app.filterText && !filterInput.preeditText
+        text: card.app.activeKind === "all" ? card.strings.t("search.placeholder")
+          : card.strings.t("search.placeholderScoped").arg(card.app.nameOf(card.app.activeKind))
         opacity: 0.58
         font.pixelSize: Style.font.heading
-        font.weight: Font.Normal
-        elide: card.rtl ? Text.ElideLeft : Text.ElideRight
+        elide: card.elideEnd
       }
 
       Row {
@@ -414,761 +345,529 @@ BorderSurface {
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.space(6)
 
-        CornerRectangle {
-          id: tabSuggestChip
-          visible: card.controller.tabSuggestionKind.length > 0
-          anchors.verticalCenter: parent.verticalCenter
-          height: Math.max(Style.space(28), Style.font.body + Style.space(14))
-          width: tabSuggestRow.implicitWidth + Style.space(14)
-          radius: Math.min(card.cornerRadius, Style.space(6))
-          color: tabSuggestMouse.containsMouse
-            ? Util.alpha(card.selectedText, card.isLight ? 0.18 : 0.16)
-            : Util.alpha(card.selectedText, card.isLight ? 0.11 : 0.09)
-          border.width: Style.normalBorderWidth
-          border.color: Util.alpha(card.selectedText, card.isLight ? 0.30 : 0.26)
+        Pill {
+          visible: card.app.tabSuggestion !== ""
+          color: hovered ? card.accent(0.18, 0.16) : card.accent(0.11, 0.09)
+          border.color: card.accent(0.30, 0.26)
+          onClicked: card.app.acceptTabSuggestion()
 
-          Row {
-            id: tabSuggestRow
-            anchors.centerIn: parent
-            spacing: Style.space(6)
+          Key { label: "Tab"; accented: true }
 
-            Keycap {
-              anchors.verticalCenter: parent.verticalCenter
-              label: "Tab"
-              accented: true
-            }
-
-            UiText {
-              anchors.verticalCenter: parent.verticalCenter
-              text: card.controller.tabSuggestionKind
-                ? card.strings.t("scope.tabSuggest").arg(card.controller.scopeDisplayName(card.controller.tabSuggestionKind))
-                : ""
-              color: card.selectedText
-              font.pixelSize: Style.font.body
-              font.weight: Font.DemiBold
-            }
-          }
-
-          MouseArea {
-            id: tabSuggestMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              card.controller.acceptTabSuggestion()
-              filterInput.forceActiveFocus()
-            }
+          UiText {
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.strings.t("scope.tabSuggest").arg(card.app.nameOf(card.app.tabSuggestion))
+            color: card.selectedText
+            font.weight: Font.DemiBold
           }
         }
 
-        CornerRectangle {
-          id: scopeTrigger
-          visible: card.controller.tabSuggestionKind.length === 0
-          anchors.verticalCenter: parent.verticalCenter
-          height: Math.max(Style.space(28), Style.font.body + Style.space(14))
-          width: scopeTriggerRow.implicitWidth + Style.space(14)
-          radius: Math.min(card.cornerRadius, Style.space(6))
-          color: (scopeTriggerMouse.containsMouse || card.controller.scopeMenuOpen)
-            ? Style.hoverFillFor(card.foreground, card.selectedText)
-            : Util.alpha(card.foreground, card.isLight ? 0.045 : 0.035)
-          border.width: Style.normalBorderWidth
-          border.color: card.controller.scopeMenuOpen
-            ? Util.alpha(card.selectedText, 0.35)
-            : card.hairlineColor
+        Pill {
+          readonly property bool open: card.app.menu === "scopes"
+          visible: card.app.tabSuggestion === ""
+          color: hovered || open ? Style.hoverFillFor(card.foreground, card.selectedText) : card.ink(0.045, 0.035)
+          border.color: open ? card.accent(0.35, 0.35) : card.hairlineColor
+          onClicked: card.app.toggleMenu("scopes")
 
-          Row {
-            id: scopeTriggerRow
-            anchors.centerIn: parent
-            spacing: Style.space(6)
-
-            UiText {
-              anchors.verticalCenter: parent.verticalCenter
-              text: card.controller.activeKind === "all"
-                ? card.strings.t("scope.all")
-                : card.strings.t("scope.scopesHint")
-              color: card.foreground
-              opacity: card.isLight ? 0.78 : 0.74
-              font.pixelSize: Style.font.body
-              font.weight: Font.Medium
-            }
-
-            OpticalGlyph {
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(11)
-              height: Style.space(11)
-              text: "󰅀"
-              fontFamily: card.monoFont
-              fontSize: Style.font.iconSmall
-              paintedSize: Style.font.iconSmall
-              color: card.foreground
-              opacity: card.subtleOpacity
-            }
-
-            Keycap {
-              anchors.verticalCenter: parent.verticalCenter
-              label: "⌃P"
-              accented: card.controller.scopeMenuOpen
-            }
+          UiText {
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.strings.t(card.app.activeKind === "all" ? "scope.all" : "scope.scopesHint")
+            opacity: card.isLight ? 0.78 : 0.74
+            font.weight: Font.Medium
           }
 
-          MouseArea {
-            id: scopeTriggerMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              card.controller.toggleScopeMenu()
-              filterInput.forceActiveFocus()
-            }
+          Icon {
+            anchors.verticalCenter: parent.verticalCenter
+            size: Style.space(11)
+            glyph: "󰅀"
+            fontSize: Style.font.iconSmall
+            color: card.foreground
+            opacity: card.subtleOpacity
           }
+
+          Key { label: "⌃P"; accented: card.app.menu === "scopes" }
         }
 
         Button {
-          id: reindexButton
           anchors.verticalCenter: parent.verticalCenter
-          enabled: !card.controller.indexing
+          enabled: !card.app.indexing
           iconText: "󰑓"
-          iconSpinning: card.controller.indexing
+          iconSpinning: card.app.indexing
           iconSize: Style.font.icon
           horizontalPadding: Style.spacing.md
           verticalPadding: Style.spacing.md
           foreground: Util.alpha(card.foreground, card.subtleOpacity)
           accent: card.selectedText
           fontFamily: card.monoFont
-          tooltipText: card.controller.lastTotalDocs > 0
-            ? card.strings.t("action.reindexWithCount").arg(Commons.I18n.formatNumber(card.controller.lastTotalDocs))
+          tooltipText: card.app.totalDocs > 0
+            ? card.strings.t("action.reindexWithCount").arg(Commons.I18n.formatNumber(card.app.totalDocs))
             : card.strings.t("action.reindexTooltip")
           onClicked: {
-            card.controller.refreshLive()
-            card.controller.triggerReindex(false, false)
+            card.app.run("reindex")
             filterInput.forceActiveFocus()
           }
         }
       }
 
-      Rectangle {
-        anchors.left: parent.left
-        anchors.right: parent.right
+      Hairline {
+        width: parent.width
         anchors.bottom: parent.bottom
-        height: Style.normalBorderWidth
-        color: card.hairlineColor
       }
     }
 
-    // ------------------------------------------------------------------
-    // Split body: left grouped feed (44%) | right Quick Look stage (56%)
-    // ------------------------------------------------------------------
+    // ---- Results (44%) and preview (56%) ----------------------------------
     Item {
       width: parent.width
       height: parent.height - card.headerHeight - card.footerHeight
 
-      Row {
-        anchors.fill: parent
-        spacing: 0
+      Item {
+        id: leftPane
+        width: Math.floor(parent.width * 0.44)
+        height: parent.height
+        clip: true
 
-        Item {
-          id: leftPane
-          width: Math.floor(parent.width * 0.44)
-          height: parent.height
+        ListView {
+          id: resultList
+          anchors.fill: parent
+          anchors.leftMargin: Style.space(10)
+          anchors.rightMargin: Style.space(10)
+          anchors.topMargin: Style.space(6)
+          anchors.bottomMargin: Style.space(8)
+          model: card.app.displayRows
           clip: true
+          spacing: Style.space(2)
+          boundsBehavior: Flickable.StopAtBounds
+          layer.enabled: scrollMask.active
+          layer.effect: MultiEffect {
+            maskEnabled: true
+            maskSource: scrollMask
+            maskThresholdMin: 0.5
+            maskSpreadAtMin: 1.0
+          }
 
-          ListView {
-            id: resultList
-            anchors.fill: parent
-            anchors.leftMargin: Style.space(10)
-            anchors.rightMargin: Style.space(10)
-            anchors.topMargin: Style.space(6)
-            anchors.bottomMargin: Style.space(8)
-            layer.enabled: scrollMask.active
-            layer.effect: MultiEffect {
-              maskEnabled: true
-              maskSource: scrollMask
-              maskThresholdMin: 0.5
-              maskSpreadAtMin: 1.0
-            }
-            model: card.controller.displayRows
-            clip: true
-            spacing: Style.space(2)
-            boundsBehavior: Flickable.StopAtBounds
+          WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            target: null
+            onWheel: function(event) { Util.wheelScroll(resultList, event, card.rowHeight * 3) }
+          }
 
-            WheelHandler {
-              acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-              target: null
-              onWheel: function(event) { Util.wheelScroll(resultList, event, card.rowHeight * 3) }
-            }
+          section.property: "section"
+          section.delegate: Item {
+            required property string section
+            width: ListView.view ? ListView.view.width : 0
+            height: section ? Math.max(Style.space(28), Style.font.bodySmall + Style.space(16)) : 0
+            visible: section !== ""
 
-            section.property: "section"
-            section.criteria: ViewSection.FullString
-            section.delegate: Item {
-              required property string section
-              width: ListView.view ? ListView.view.width : 0
-              height: section.length > 0 ? Math.max(Style.space(28), Style.font.bodySmall + Style.space(16)) : 0
-              visible: section.length > 0
-
-              UiText {
-                anchors.left: parent.left
-                anchors.leftMargin: Style.space(10)
-                anchors.bottom: parent.bottom
-                anchors.bottomMargin: Style.space(5)
-                text: section
-                color: card.foreground
-                opacity: card.subtleOpacity
-                font.pixelSize: Style.font.bodySmall
-                font.weight: Font.DemiBold
-                font.letterSpacing: 0.3
-              }
-            }
-
-            delegate: BorderSurface {
-              id: row
-              required property int index
-              required property var modelData
-
-              readonly property var item: modelData || ({})
-              readonly property bool hasCursor: card.controller.cursorActive && row.index === card.controller.selectedIndex
-              readonly property string svgUrl: card.controller.agentIconUrl(item.kind, row.hasCursor)
-              readonly property bool usesSvg: svgUrl.length > 0
-              readonly property bool isLive: Boolean(item.liveStatus && String(item.liveStatus).length > 0)
-              readonly property string ageText: card.controller.formatAge(Number(item.ts_sec || 0), false)
-
-              width: ListView.view ? ListView.view.width : 0
-              height: card.rowHeight
-              radius: Math.min(card.cornerRadius, Style.space(8))
-              color: row.hasCursor ? card.selectedBackground : "transparent"
-              fillGradient: row.hasCursor ? Commons.Color.menu.selectedBackgroundGradient : null
-              borderSpec: row.hasCursor ? card.selectedBorderSpec : Border.none()
-
-              CornerRectangle {
-                id: iconTile
-                width: Style.space(30)
-                height: Style.space(30)
-                radius: Math.min(card.cornerRadius, Style.space(7))
-                anchors.left: parent.left
-                anchors.leftMargin: card.rowReservedBorderLeft + Style.space(9)
-                anchors.verticalCenter: parent.verticalCenter
-                color: row.hasCursor
-                  ? Util.alpha(card.selectedText, card.isLight ? 0.18 : 0.14)
-                  : card.tileFillIdle
-
-                Image {
-                  visible: row.usesSvg
-                  anchors.centerIn: parent
-                  width: Style.space(16)
-                  height: Style.space(16)
-                  sourceSize.width: Math.ceil(width * Screen.devicePixelRatio)
-                  sourceSize.height: Math.ceil(height * Screen.devicePixelRatio)
-                  source: row.svgUrl
-                  fillMode: Image.PreserveAspectFit
-                  asynchronous: true
-                  cache: true
-                  smooth: true
-                  opacity: row.hasCursor ? 1.0 : 0.88
-                }
-
-                OpticalGlyph {
-                  visible: !row.usesSvg
-                  anchors.centerIn: parent
-                  width: Style.space(16)
-                  height: Style.space(16)
-                  text: card.controller.rowGlyph(row.item)
-                  fontFamily: card.monoFont
-                  fontSize: Style.font.icon
-                  paintedSize: Style.font.icon
-                  color: row.hasCursor ? card.selectedText : Util.alpha(card.foreground, 0.76)
-                }
-              }
-
-              Column {
-                anchors.left: iconTile.right
-                anchors.leftMargin: Style.space(11)
-                anchors.right: parent.right
-                anchors.rightMargin: card.rowReservedBorderRight + Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(2)
-
-                UiText {
-                  width: parent.width
-                  text: String(row.item.displayTitle || "")
-                  color: row.hasCursor ? card.selectedText : card.foreground
-                  font.pixelSize: Style.font.title
-                  font.weight: Font.Medium
-                  elide: card.rtl ? Text.ElideLeft : Text.ElideRight
-                }
-
-                Item {
-                  width: parent.width
-                  height: Math.max(subLabel.implicitHeight, rowLiveBadge.implicitHeight)
-
-                  UiText {
-                    id: subLabel
-                    anchors.left: parent.left
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.right: rowLiveBadge.visible
-                      ? rowLiveBadge.left
-                      : (ageLabel.visible ? ageLabel.left : parent.right)
-                    anchors.rightMargin: (rowLiveBadge.visible || ageLabel.visible) ? Style.space(8) : 0
-                    text: String(row.item.displaySubtitle || "")
-                    color: card.foreground
-                    opacity: row.hasCursor ? (card.isLight ? 0.78 : 0.70) : card.mutedOpacity
-                    font.pixelSize: Style.font.bodySmall
-                    elide: row.item.kind === "file" ? Text.ElideLeft : Text.ElideMiddle
-                  }
-
-                  LiveBadge {
-                    id: rowLiveBadge
-                    visible: row.isLive
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    status: String(row.item.liveStatus || "")
-                    label: String(row.item.liveLabel || "")
-                    compact: true
-                  }
-
-                  UiText {
-                    id: ageLabel
-                    visible: !row.isLive && row.ageText.length > 0
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: row.ageText
-                    color: card.foreground
-                    opacity: row.hasCursor ? (card.isLight ? 0.68 : 0.58) : card.subtleOpacity
-                    font.pixelSize: Style.font.bodySmall
-                  }
-                }
-              }
-
-              MouseArea {
-                id: rowMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onEntered: card.controller.selectFromPointer(row.index, row, { x: rowMouse.mouseX, y: rowMouse.mouseY })
-                onPositionChanged: function(mouse) { card.controller.selectFromPointer(row.index, row, mouse) }
-                onClicked: {
-                  card.controller.dismissPopovers()
-                  card.controller.selectFromClick(row.index)
-                  filterInput.forceActiveFocus()
-                }
-                onDoubleClicked: {
-                  card.controller.dismissPopovers()
-                  card.controller.selectFromClick(row.index)
-                  card.controller.activateHit(row.item)
-                }
-              }
+            UiText {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(10)
+              anchors.bottom: parent.bottom
+              anchors.bottomMargin: Style.space(5)
+              text: section
+              opacity: card.subtleOpacity
+              font.pixelSize: Style.font.bodySmall
+              font.weight: Font.DemiBold
+              font.letterSpacing: 0.3
             }
           }
 
-          Rectangle {
-            id: scrollMask
-            readonly property bool active: !!Commons.Color.menu.backgroundGradient && resultList.contentHeight > resultList.height
-            readonly property real fade: height > 0 ? topFade.height / height : 0
-            anchors.fill: resultList
-            visible: false
-            layer.enabled: active
-            gradient: Gradient {
-              GradientStop { position: 0; color: Qt.rgba(1, 1, 1, 1 - topFade.opacity) }
-              GradientStop { position: scrollMask.fade; color: "white" }
-              GradientStop { position: 1 - scrollMask.fade; color: "white" }
-              GradientStop { position: 1; color: Qt.rgba(1, 1, 1, 1 - bottomFade.opacity) }
-            }
-          }
+          delegate: BorderSurface {
+            id: row
+            required property int index
+            required property var modelData
+            readonly property bool selected: index === card.app.selectedIndex
 
-          Rectangle {
-            id: topFade
-            anchors.left: resultList.left
-            anchors.right: resultList.right
-            anchors.top: resultList.top
-            height: Math.min(Style.space(24), resultList.height / 2)
-            visible: opacity > 0 && !scrollMask.active
-            opacity: resultList.contentHeight > resultList.height
-              ? Math.max(0, Math.min(1, (resultList.contentY - resultList.originY) / height))
-              : 0
-            gradient: Gradient {
-              GradientStop { position: 0; color: card.background }
-              GradientStop { position: 1; color: Util.alpha(card.background, 0) }
-            }
-          }
-
-          Rectangle {
-            id: bottomFade
-            anchors.left: resultList.left
-            anchors.right: resultList.right
-            anchors.bottom: resultList.bottom
-            height: Math.min(Style.space(24), resultList.height / 2)
-            visible: opacity > 0 && !scrollMask.active
-            opacity: resultList.contentHeight > resultList.height
-              ? Math.max(0, Math.min(1, (resultList.originY + resultList.contentHeight - resultList.height - resultList.contentY) / height))
-              : 0
-            gradient: Gradient {
-              GradientStop { position: 0; color: Util.alpha(card.background, 0) }
-              GradientStop { position: 1; color: card.background }
-            }
-          }
-        }
-
-        // Right pane: Quick Look preview stage
-        Item {
-          id: previewPane
-          width: parent.width - leftPane.width
-          height: parent.height
-          clip: true
-
-          Rectangle {
-            visible: card.controller.displayRows.length > 0
-            anchors.fill: parent
-            color: card.subtleTint
-          }
-
-          Rectangle {
-            visible: card.controller.displayRows.length > 0
-            anchors.left: parent.left
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            width: Style.normalBorderWidth
-            color: card.hairlineColor
-          }
-
-          Item {
-            id: previewIdentity
-            visible: card.controller.currentHit !== null
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            height: Math.max(Style.space(70), Style.font.title + Style.font.bodySmall + Style.space(42))
+            width: ListView.view ? ListView.view.width : 0
+            height: card.rowHeight
+            radius: Math.min(card.cornerRadius, Style.space(8))
+            color: selected ? card.selectedBackground : "transparent"
+            fillGradient: selected ? Commons.Color.menu.selectedBackgroundGradient : null
+            borderSpec: selected ? card.selectedBorderSpec : Border.none()
 
             CornerRectangle {
-              id: previewIconTile
-              width: Style.space(36)
-              height: Style.space(36)
-              radius: Math.min(card.cornerRadius, Style.space(8))
+              id: iconTile
+              width: Style.space(30)
+              height: Style.space(30)
+              radius: Math.min(card.cornerRadius, Style.space(7))
               anchors.left: parent.left
-              anchors.leftMargin: Style.space(22)
+              anchors.leftMargin: Border.left(card.selectedBorderSpec) + Style.space(9)
               anchors.verticalCenter: parent.verticalCenter
-              color: card.tileFillIdle
+              color: row.selected ? card.accent(0.18, 0.14) : card.tileFill
 
-              readonly property string url: card.controller.currentHit
-                ? card.controller.agentIconUrl(card.controller.currentHit.kind, false)
-                : ""
-
-              Image {
-                visible: previewIconTile.url.length > 0
+              Icon {
                 anchors.centerIn: parent
-                width: Style.space(20)
-                height: Style.space(20)
-                sourceSize.width: Math.ceil(width * Screen.devicePixelRatio)
-                sourceSize.height: Math.ceil(height * Screen.devicePixelRatio)
-                source: previewIconTile.url
-                fillMode: Image.PreserveAspectFit
-                asynchronous: true
-                cache: true
-                smooth: true
+                url: card.app.agentIconUrl(row.modelData.kind, row.selected ? card.isSelectionLight : card.isLight)
+                glyph: card.app.rowGlyph(row.modelData)
+                color: row.selected ? card.selectedText : Util.alpha(card.foreground, 0.76)
+                svgOpacity: row.selected ? 1.0 : 0.88
               }
-
-              OpticalGlyph {
-                visible: previewIconTile.url.length === 0
-                anchors.centerIn: parent
-                width: Style.space(20)
-                height: Style.space(20)
-                text: card.controller.rowGlyph(card.controller.currentHit)
-                fontFamily: card.monoFont
-                fontSize: Style.font.iconLarge
-                paintedSize: Style.font.iconLarge
-                color: card.selectedText
-                opacity: 0.88
-              }
-            }
-
-            LiveBadge {
-              id: previewLiveBadge
-              visible: Boolean(card.controller.currentHit && card.controller.currentHit.liveStatus)
-              anchors.right: parent.right
-              anchors.rightMargin: Style.space(22)
-              anchors.verticalCenter: parent.verticalCenter
-              status: card.controller.currentHit ? String(card.controller.currentHit.liveStatus || "") : ""
-              label: card.controller.currentHit ? String(card.controller.currentHit.liveLabel || "") : ""
-              compact: false
             }
 
             Column {
-              anchors.left: previewIconTile.right
-              anchors.leftMargin: Style.space(13)
-              anchors.right: previewLiveBadge.visible ? previewLiveBadge.left : parent.right
-              anchors.rightMargin: previewLiveBadge.visible ? Style.space(12) : Style.space(22)
+              anchors.left: iconTile.right
+              anchors.leftMargin: Style.space(11)
+              anchors.right: parent.right
+              anchors.rightMargin: Border.right(card.selectedBorderSpec) + Style.space(10)
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(2)
 
               UiText {
                 width: parent.width
-                text: card.controller.previewPrimaryTitle(card.controller.currentHit)
-                color: card.foreground
+                text: row.modelData.title
+                color: row.selected ? card.selectedText : card.foreground
                 font.pixelSize: Style.font.title
-                font.weight: Font.DemiBold
-                elide: Text.ElideMiddle
+                font.weight: Font.Medium
+                elide: card.elideEnd
               }
 
-              UiText {
+              Item {
                 width: parent.width
-                text: card.controller.previewSecondaryMeta(card.controller.currentHit)
-                color: card.foreground
-                opacity: card.mutedOpacity
-                font.pixelSize: Style.font.bodySmall
-                elide: Text.ElideMiddle
-              }
-            }
-
-            Rectangle {
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.leftMargin: Style.space(22)
-              anchors.rightMargin: Style.space(22)
-              anchors.bottom: parent.bottom
-              height: Style.normalBorderWidth
-              color: card.hairlineColor
-            }
-          }
-
-          Item {
-            id: previewStage
-            visible: card.controller.currentHit !== null
-              && !card.controller.currentIsImage
-              && !card.controller.currentIsDir
-              && !card.controller.livePaneLoading
-              && !(card.controller.currentIsFile && card.controller.previewFileStatus !== "ready")
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: previewIdentity.bottom
-            anchors.bottom: parent.bottom
-            anchors.leftMargin: Style.space(22)
-            anchors.rightMargin: Style.space(22)
-            anchors.topMargin: Style.space(16)
-            anchors.bottomMargin: Style.space(12)
-            clip: true
-
-            Flickable {
-              id: previewFlick
-              anchors.fill: parent
-              clip: true
-              boundsBehavior: Flickable.StopAtBounds
-              contentWidth: width
-              contentHeight: card.controller.previewUsesCodeStyle ? codeColumn.implicitHeight : proseBody.implicitHeight
-
-              WheelHandler {
-                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                target: null
-                onWheel: function(event) { Util.wheelScroll(previewFlick, event, Style.space(64)) }
-              }
-
-              UiText {
-                id: proseBody
-                visible: !card.controller.previewUsesCodeStyle
-                width: previewFlick.width
-                text: card.controller.currentHit ? String(card.controller.currentHit.snippet || "") : ""
-                color: card.foreground
-                opacity: 0.92
-                font.pixelSize: Style.font.subtitle
-                font.weight: Font.Normal
-                lineHeight: 1.56
-                wrapMode: Text.Wrap
-                onTextChanged: previewFlick.contentY = 0
-              }
-
-              Column {
-                id: codeColumn
-                visible: card.controller.previewUsesCodeStyle
-                width: previewFlick.width
-                spacing: Style.space(8)
-
-                CornerRectangle {
-                  width: parent.width
-                  implicitHeight: codeBody.implicitHeight + Style.space(24)
-                  height: implicitHeight
-                  radius: Math.min(card.cornerRadius, Style.space(6))
-                  color: card.codeWellFill
-                  border.width: Style.normalBorderWidth
-                  border.color: card.codeWellBorder
-
-                  MonoText {
-                    id: codeBody
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: Style.space(12)
-                    text: card.controller.currentHasLivePane
-                      ? card.controller.livePaneText
-                      : (card.controller.currentHit
-                        ? (card.controller.currentIsFile ? card.controller.previewFileText : String(card.controller.currentHit.snippet || ""))
-                        : "")
-                    color: card.foreground
-                    opacity: 0.90
-                    font.pixelSize: Style.font.body
-                    lineHeight: 1.48
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                    onTextChanged: previewFlick.contentY = 0
-                  }
-                }
+                height: Math.max(subtitle.implicitHeight, trailing.implicitHeight)
 
                 UiText {
-                  visible: card.controller.currentIsFile && card.controller.previewFileTruncated
-                  text: card.strings.t("preview.truncated")
-                  color: card.foreground
-                  opacity: card.subtleOpacity
-                  font.pixelSize: Style.font.caption
+                  id: subtitle
+                  anchors.left: parent.left
+                  anchors.right: trailing.left
+                  anchors.rightMargin: trailing.width > 0 ? Style.space(8) : 0
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: row.modelData.subtitle
+                  opacity: row.selected ? (card.isLight ? 0.78 : 0.70) : card.mutedOpacity
+                  font.pixelSize: Style.font.bodySmall
+                  elide: row.modelData.kind === "file" ? Text.ElideLeft : Text.ElideMiddle
+                }
+
+                Row {
+                  id: trailing
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+
+                  LiveBadge {
+                    id: liveBadge
+                    item: row.modelData
+                  }
+
+                  UiText {
+                    visible: !liveBadge.visible && text !== ""
+                    text: card.app.formatAge(row.modelData.ts_sec, "")
+                    opacity: row.selected ? (card.isLight ? 0.68 : 0.58) : card.subtleOpacity
+                    font.pixelSize: Style.font.bodySmall
+                  }
                 }
               }
             }
 
-            Rectangle {
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.bottom: parent.bottom
-              height: Style.space(26)
-              visible: opacity > 0
-              opacity: previewFlick.contentHeight > previewFlick.height
-                ? Math.max(0, Math.min(1, (previewFlick.contentHeight - previewFlick.height - previewFlick.contentY) / height))
-                : 0
-              gradient: Gradient {
-                GradientStop { position: 0; color: Util.alpha(card.previewSurfaceColor, 0) }
-                GradientStop { position: 1; color: card.previewSurfaceColor }
+            MouseArea {
+              id: rowMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              // The gate ignores rows that scroll under a pointer that is not moving.
+              function hover(point) {
+                if (!card.app.menu && pointerGate.moved(row, point)) card.app.select(row.index)
               }
+              onEntered: hover({ x: mouseX, y: mouseY })
+              onPositionChanged: function(mouse) { hover(mouse) }
+              onClicked: {
+                card.app.menu = ""
+                card.app.select(row.index)
+                filterInput.forceActiveFocus()
+              }
+              onDoubleClicked: card.app.run("activate")
+            }
+          }
+        }
+
+        // Over a gradient background the list is masked instead, as a fade needs one solid color.
+        Rectangle {
+          id: scrollMask
+          readonly property bool active: !!Commons.Color.menu.backgroundGradient && resultList.contentHeight > resultList.height
+          readonly property real edge: height > 0 ? topFade.height / height : 0
+          anchors.fill: resultList
+          visible: false
+          layer.enabled: active
+          gradient: Gradient {
+            GradientStop { position: 0; color: Qt.rgba(1, 1, 1, 1 - topFade.opacity) }
+            GradientStop { position: scrollMask.edge; color: "white" }
+            GradientStop { position: 1 - scrollMask.edge; color: "white" }
+            GradientStop { position: 1; color: Qt.rgba(1, 1, 1, 1 - bottomFade.opacity) }
+          }
+        }
+
+        EdgeFade {
+          id: topFade
+          atTop: true
+          visible: !scrollMask.active
+          anchors.left: resultList.left
+          anchors.right: resultList.right
+          anchors.top: resultList.top
+          overflow: resultList.contentY - resultList.originY
+        }
+
+        EdgeFade {
+          id: bottomFade
+          visible: !scrollMask.active
+          anchors.left: resultList.left
+          anchors.right: resultList.right
+          anchors.bottom: resultList.bottom
+          overflow: resultList.originY + resultList.contentHeight - resultList.height - resultList.contentY
+        }
+      }
+
+      Rectangle {
+        visible: card.hit !== null
+        anchors.left: leftPane.right
+        anchors.right: parent.right
+        height: parent.height
+        color: card.subtleTint
+        clip: true
+
+        Rectangle {
+          width: Style.normalBorderWidth
+          height: parent.height
+          color: card.hairlineColor
+        }
+
+        Item {
+          id: previewIdentity
+          width: parent.width
+          height: Math.max(Style.space(70), Style.font.title + Style.font.bodySmall + Style.space(42))
+
+          CornerRectangle {
+            id: previewTile
+            width: Style.space(36)
+            height: Style.space(36)
+            radius: Math.min(card.cornerRadius, Style.space(8))
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(22)
+            anchors.verticalCenter: parent.verticalCenter
+            color: card.tileFill
+
+            Icon {
+              anchors.centerIn: parent
+              size: Style.space(20)
+              url: card.app.agentIconUrl(card.hit?.kind, card.isLight)
+              glyph: card.app.rowGlyph(card.hit)
+              fontSize: Style.font.iconLarge
+              color: card.selectedText
+              glyphOpacity: 0.88
             }
           }
 
-          SizedImage {
-            visible: card.controller.currentHit !== null && card.controller.currentIsImage
-            anchors.left: parent.left
+          LiveBadge {
+            id: previewBadge
+            item: card.hit
             anchors.right: parent.right
-            anchors.top: previewIdentity.bottom
-            anchors.bottom: parent.bottom
-            anchors.leftMargin: Style.space(22)
             anchors.rightMargin: Style.space(22)
-            anchors.topMargin: Style.space(16)
-            anchors.bottomMargin: Style.space(16)
-            url: card.controller.currentIsImage ? Util.fileUrl(card.controller.currentTarget.path) : ""
-            verticalAlignment: Image.AlignTop
-            asynchronous: true
-            smooth: true
+            anchors.verticalCenter: parent.verticalCenter
           }
 
           Column {
-            visible: card.controller.currentHit !== null && (card.controller.currentIsDir
-              || card.controller.livePaneLoading
-              || (card.controller.currentIsFile && card.controller.previewFileStatus !== "ready"))
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.leftMargin: Style.space(28)
-            anchors.rightMargin: Style.space(28)
+            anchors.left: previewTile.right
+            anchors.leftMargin: Style.space(13)
+            anchors.right: previewBadge.visible ? previewBadge.left : parent.right
+            anchors.rightMargin: previewBadge.visible ? Style.space(12) : Style.space(22)
             anchors.verticalCenter: parent.verticalCenter
-            anchors.verticalCenterOffset: Style.space(12)
-            spacing: Style.space(10)
+            spacing: Style.space(2)
 
-            OpticalGlyph {
-              width: Style.space(34)
-              height: Style.space(34)
-              anchors.horizontalCenter: parent.horizontalCenter
-              text: card.controller.livePaneLoading ? "󰆍" : (card.controller.currentIsDir ? "󰉋" : "󰈔")
-              fontFamily: card.monoFont
-              fontSize: Style.font.displayLarge
-              paintedSize: Style.font.displayLarge
-              color: card.selectedText
-              opacity: 0.65
-            }
-
-            MonoText {
-              visible: !card.controller.livePaneLoading && (!card.controller.currentIsFile || card.controller.previewFileStatus !== "loading")
+            UiText {
               width: parent.width
-              horizontalAlignment: Text.AlignHCenter
-              text: card.controller.currentHit ? card.controller.displayPath(card.controller.currentTarget.path) : ""
-              color: card.foreground
-              opacity: 0.74
-              font.pixelSize: Style.font.body
+              text: card.app.previewTitle(card.hit)
+              font.pixelSize: Style.font.title
+              font.weight: Font.DemiBold
               elide: Text.ElideMiddle
             }
 
             UiText {
               width: parent.width
-              horizontalAlignment: Text.AlignHCenter
-              text: card.controller.livePaneLoading
-                ? card.strings.t("preview.loading")
-                : (card.controller.currentIsDir
-                  ? card.strings.t("preview.directory")
-                  : ((card.controller.previewFileStatus === "loading" || card.controller.previewFileStatus === "") ? card.strings.t("preview.loading")
-                    : (card.controller.previewFileStatus === "binary" ? card.strings.t("preview.binary")
-                      : (card.controller.previewFileStatus === "empty" ? card.strings.t("preview.emptyFile")
-                        : card.strings.t("preview.unreadable")))))
-              color: card.foreground
+              text: card.app.previewMeta(card.hit)
               opacity: card.mutedOpacity
-              font.pixelSize: Style.font.body
+              font.pixelSize: Style.font.bodySmall
+              elide: Text.ElideMiddle
             }
+          }
+
+          Hairline {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: Style.space(22)
+            anchors.rightMargin: Style.space(22)
+            anchors.bottom: parent.bottom
+          }
+        }
+
+        PreviewArea {
+          visible: !card.app.currentIsImage && !card.app.previewNotice
+          clip: true
+
+          Flickable {
+            id: previewFlick
+            anchors.fill: parent
+            boundsBehavior: Flickable.StopAtBounds
+            contentHeight: card.app.previewIsCode ? code.implicitHeight : prose.implicitHeight
+
+            WheelHandler {
+              acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+              target: null
+              onWheel: function(event) { Util.wheelScroll(previewFlick, event, Style.space(64)) }
+            }
+
+            UiText {
+              id: prose
+              visible: !card.app.previewIsCode
+              width: previewFlick.width
+              text: card.app.previewBody
+              opacity: 0.92
+              font.pixelSize: Style.font.subtitle
+              lineHeight: 1.56
+              wrapMode: Text.Wrap
+              onTextChanged: previewFlick.contentY = 0
+            }
+
+            Column {
+              id: code
+              visible: card.app.previewIsCode
+              width: previewFlick.width
+              spacing: Style.space(8)
+
+              CornerRectangle {
+                width: parent.width
+                height: codeText.implicitHeight + Style.space(24)
+                radius: Math.min(card.cornerRadius, Style.space(6))
+                color: card.isLight ? Util.alpha(card.foreground, 0.055) : Util.alpha(card.background, 0.62)
+                border.width: Style.normalBorderWidth
+                border.color: card.ink(0.13, 0.08)
+
+                UiText {
+                  id: codeText
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.top: parent.top
+                  anchors.margins: Style.space(12)
+                  text: card.app.previewBody
+                  opacity: 0.90
+                  font.family: card.monoFont
+                  lineHeight: 1.48
+                  wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                }
+              }
+
+              UiText {
+                visible: card.app.previewTruncated
+                text: card.strings.t("preview.truncated")
+                opacity: card.subtleOpacity
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
+
+          EdgeFade {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: Style.space(26)
+            tint: Qt.tint(card.background, card.subtleTint)
+            overflow: previewFlick.contentHeight - previewFlick.height - previewFlick.contentY
+          }
+        }
+
+        PreviewArea {
+          visible: card.app.currentIsImage
+
+          SizedImage {
+            anchors.fill: parent
+            url: card.app.currentIsImage ? Util.fileUrl(card.hit?.path ?? "") : ""
+            verticalAlignment: Image.AlignTop
+            asynchronous: true
+            smooth: true
+          }
+        }
+
+        Column {
+          readonly property bool isTerminal: card.app.previewKey !== (card.hit?.path ?? "")
+          visible: card.app.previewNotice !== ""
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.margins: Style.space(28)
+          anchors.verticalCenter: parent.verticalCenter
+          anchors.verticalCenterOffset: Style.space(12)
+          spacing: Style.space(10)
+
+          Icon {
+            anchors.horizontalCenter: parent.horizontalCenter
+            size: Style.space(34)
+            glyph: card.app.currentIsDir ? "󰉋" : parent.isTerminal ? "󰆍" : "󰈔"
+            fontSize: Style.font.displayLarge
+            color: card.selectedText
+            opacity: 0.65
+          }
+
+          UiText {
+            visible: card.app.previewNotice !== "loading"
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            text: card.app.shortPath(card.hit?.path ?? "")
+            opacity: 0.74
+            font.family: card.monoFont
+            elide: Text.ElideMiddle
+          }
+
+          UiText {
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            text: card.strings.t("preview." + card.app.previewNotice)
+            opacity: card.mutedOpacity
           }
         }
       }
 
       Column {
+        visible: card.hit === null
         anchors.centerIn: parent
         width: parent.width - Style.space(64)
         spacing: Style.space(10)
-        visible: card.controller.displayRows.length === 0
 
-        OpticalGlyph {
-          width: Style.space(32)
-          height: Style.space(32)
+        Icon {
           anchors.horizontalCenter: parent.horizontalCenter
-          text: card.controller.serverError ? "󰅙" : (card.controller.activeKind === "live" ? "󰚩" : "󰍉")
-          fontFamily: card.monoFont
+          size: Style.space(32)
+          glyph: card.app.serverError ? "󰅙" : card.app.activeKind === "live" ? "󰚩" : "󰍉"
           fontSize: Style.font.displayLarge
-          paintedSize: Style.font.displayLarge
-          color: card.controller.serverError ? Commons.Color.urgent : card.selectedText
+          color: card.app.serverError ? Commons.Color.urgent : card.selectedText
           opacity: 0.78
         }
 
         UiText {
           width: parent.width
           horizontalAlignment: Text.AlignHCenter
-          text: card.controller.serverError
-            ? card.strings.t("status.error")
-            : (!card.controller.hasLoaded
-              ? card.strings.t("status.searching")
-              : (card.controller.filterText
-                ? card.strings.t("status.empty").arg(card.controller.filterText)
-                : (card.controller.activeKind === "live"
-                  ? card.strings.t("status.emptyLive")
-                  : card.strings.t("status.emptyDefault"))))
-          color: card.foreground
+          text: card.app.serverError ? card.strings.t("status.error")
+            : !card.app.hasLoaded ? card.strings.t("status.searching")
+            : card.app.filterText ? card.strings.t("status.empty").arg(card.app.filterText)
+            : card.strings.t(card.app.activeKind === "live" ? "status.emptyLive" : "status.emptyDefault")
           opacity: 0.68
           font.pixelSize: Style.font.title
-          elide: card.rtl ? Text.ElideLeft : Text.ElideRight
+          elide: card.elideEnd
         }
 
-        PreviewAction {
-          visible: card.controller.serverError
+        Button {
+          visible: card.app.serverError
           anchors.horizontalCenter: parent.horizontalCenter
+          foreground: card.foreground
+          accent: card.selectedText
+          fontFamily: card.uiFont
+          fontSize: Style.font.body
+          iconSize: Style.font.iconSmall
           iconText: "󰑓"
           text: card.strings.t("action.retry")
-          onClicked: card.controller.retryServer()
+          onClicked: card.app.retryServer()
         }
       }
     }
 
-    // ------------------------------------------------------------------
-    // Full-width Action Bar with tactile keycaps
-    // ------------------------------------------------------------------
-    Item {
-      id: actionBar
+    // ---- Action bar -------------------------------------------------------
+    Rectangle {
       width: parent.width
       height: card.footerHeight
+      color: card.ink(0.025, 0.015)
 
-      Rectangle {
-        anchors.fill: parent
-        color: Util.alpha(card.foreground, card.isLight ? 0.025 : 0.015)
-      }
-
-      Rectangle {
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        height: Style.normalBorderWidth
-        color: card.hairlineColor
-      }
+      Hairline { width: parent.width }
 
       Row {
         anchors.left: parent.left
@@ -1176,137 +875,76 @@ BorderSurface {
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.space(14)
 
-        Item {
+        Cue {
           visible: !card.compactFooter
-          anchors.verticalCenter: parent.verticalCenter
-          implicitWidth: tabCueRow.implicitWidth
-          implicitHeight: tabCueRow.implicitHeight
-          width: implicitWidth
-          height: implicitHeight
-
-          Row {
-            id: tabCueRow
-            spacing: Style.space(6)
-
-            Keycap {
-              anchors.verticalCenter: parent.verticalCenter
-              label: "Tab"
-              accented: card.controller.tabSuggestionKind.length > 0
-            }
-
-            UiText {
-              anchors.verticalCenter: parent.verticalCenter
-              text: card.controller.tabSuggestionKind
-                ? card.strings.t("scope.tabSuggest").arg(card.controller.scopeDisplayName(card.controller.tabSuggestionKind))
-                : card.controller.nextScopeLabel
-              color: card.controller.tabSuggestionKind ? card.selectedText : card.foreground
-              opacity: tabCueMouse.containsMouse ? 0.90 : card.mutedOpacity
-              font.pixelSize: Style.font.bodySmall
-            }
-          }
-
-          MouseArea {
-            id: tabCueMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              if (!card.controller.acceptTabSuggestion()) card.controller.cycleScope(1)
-              filterInput.forceActiveFocus()
-            }
-          }
+          keyLabel: "Tab"
+          active: card.app.tabSuggestion !== ""
+          text: active ? card.strings.t("scope.tabSuggest").arg(card.app.nameOf(card.app.tabSuggestion))
+            : card.app.nameOf(card.app.nextScope)
+          onClicked: card.app.acceptTabSuggestion()
         }
 
-        Item {
-          visible: !card.compactFooter && card.controller.activeKind !== "all"
-          anchors.verticalCenter: parent.verticalCenter
-          implicitWidth: clearCueRow.implicitWidth
-          implicitHeight: clearCueRow.implicitHeight
-          width: implicitWidth
-          height: implicitHeight
-
-          Row {
-            id: clearCueRow
-            spacing: Style.space(6)
-
-            Keycap {
-              anchors.verticalCenter: parent.verticalCenter
-              label: "⌫"
-            }
-
-            UiText {
-              anchors.verticalCenter: parent.verticalCenter
-              text: card.strings.t("scope.clearHint")
-              color: card.foreground
-              opacity: clearCueMouse.containsMouse ? 0.88 : card.mutedOpacity
-              font.pixelSize: Style.font.bodySmall
-            }
-          }
-
-          MouseArea {
-            id: clearCueMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              card.controller.setKind("all")
-              filterInput.forceActiveFocus()
-            }
-          }
+        Cue {
+          visible: !card.compactFooter && card.app.activeKind !== "all"
+          keyLabel: "⌫"
+          text: card.strings.t("scope.all")
+          onClicked: card.app.setKind("all")
         }
 
-        Item {
-          anchors.verticalCenter: parent.verticalCenter
-          implicitWidth: scopesCueRow.implicitWidth
-          implicitHeight: scopesCueRow.implicitHeight
-          width: implicitWidth
-          height: implicitHeight
-
-          Row {
-            id: scopesCueRow
-            spacing: Style.space(6)
-
-            Keycap {
-              anchors.verticalCenter: parent.verticalCenter
-              label: "⌃P"
-              accented: card.controller.scopeMenuOpen
-            }
-
-            UiText {
-              visible: !card.compactFooter
-              anchors.verticalCenter: parent.verticalCenter
-              text: card.strings.t("scope.scopesHint")
-              color: card.controller.scopeMenuOpen ? card.selectedText : card.foreground
-              opacity: (card.controller.scopeMenuOpen || scopesCueMouse.containsMouse) ? 0.88 : card.mutedOpacity
-              font.pixelSize: Style.font.bodySmall
-            }
-          }
-
-          MouseArea {
-            id: scopesCueMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              card.controller.toggleScopeMenu()
-              filterInput.forceActiveFocus()
-            }
-          }
+        Cue {
+          keyLabel: "⌃P"
+          active: card.app.menu === "scopes"
+          text: card.strings.t("scope.scopesHint")
+          textVisible: !card.compactFooter
+          onClicked: card.app.toggleMenu("scopes")
         }
       }
 
       Row {
-        visible: card.controller.currentHit !== null
+        visible: card.hit !== null
         anchors.right: parent.right
         anchors.rightMargin: Style.space(14)
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.space(10)
 
-        PrimaryAction {
+        BorderSurface {
           anchors.verticalCenter: parent.verticalCenter
-          text: card.controller.primaryActionLabel(card.controller.currentHit)
-          keyHint: "↵"
-          onClicked: card.controller.activateHit(card.controller.currentHit)
+          implicitWidth: primaryRow.implicitWidth + Style.space(18) + Border.left(borderSpec) + Border.right(borderSpec)
+          implicitHeight: Math.max(Style.space(28), primaryRow.implicitHeight + Style.space(8))
+          radius: Math.min(card.cornerRadius, Style.space(6))
+          color: primaryMouse.pressed ? Style.pressedFillFor(card.selectedText, card.selectedText)
+            : primaryMouse.containsMouse ? card.accent(0.22, 0.20) : card.selectedBackground
+          fillGradient: primaryMouse.containsMouse ? null : Commons.Color.menu.selectedBackgroundGradient
+          borderSpec: card.selectedBorderSpec
+          scale: primaryMouse.pressed ? 0.97 : 1
+
+          Behavior on color { ColorAnimation { duration: Style.duration(100) } }
+          Behavior on scale {
+            NumberAnimation { duration: Style.duration(140); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+          }
+
+          Row {
+            id: primaryRow
+            anchors.centerIn: parent
+            spacing: Style.space(7)
+
+            UiText {
+              anchors.verticalCenter: parent.verticalCenter
+              text: card.app.primaryAction(card.hit).label
+              color: card.selectedText
+              font.weight: Font.DemiBold
+            }
+
+            Key { label: "↵"; accented: true }
+          }
+
+          MouseArea {
+            id: primaryMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: card.app.run("activate")
+          }
         }
 
         Rectangle {
@@ -1316,69 +954,47 @@ BorderSurface {
           color: card.hairlineColor
         }
 
-        CornerRectangle {
-          id: actionsBtn
-          anchors.verticalCenter: parent.verticalCenter
+        Pill {
+          id: actionsButton
+          readonly property bool open: card.app.menu === "actions"
           height: Math.max(Style.space(28), Style.font.body + Style.space(12))
-          width: actionsBtnRow.implicitWidth + Style.space(14)
-          radius: Math.min(card.cornerRadius, Style.space(6))
-          color: (actionsBtnMouse.containsMouse || card.controller.actionsMenuOpen)
-            ? Style.hoverFillFor(card.foreground, card.selectedText)
-            : "transparent"
-          border.width: card.controller.actionsMenuOpen ? Style.normalBorderWidth : 0
-          border.color: Util.alpha(card.selectedText, 0.35)
+          color: hovered || open ? Style.hoverFillFor(card.foreground, card.selectedText) : "transparent"
+          border.width: open ? Style.normalBorderWidth : 0
+          border.color: card.accent(0.35, 0.35)
+          onClicked: card.app.toggleMenu("actions")
 
-          Row {
-            id: actionsBtnRow
-            anchors.centerIn: parent
-            spacing: Style.space(6)
-
-            UiText {
-              anchors.verticalCenter: parent.verticalCenter
-              text: card.strings.t("action.actions")
-              color: card.controller.actionsMenuOpen ? card.selectedText : card.foreground
-              opacity: card.controller.actionsMenuOpen ? 1.0 : (card.isLight ? 0.78 : 0.74)
-              font.pixelSize: Style.font.body
-              font.weight: Font.Medium
-            }
-
-            Keycap {
-              anchors.verticalCenter: parent.verticalCenter
-              label: "⌃K"
-              accented: card.controller.actionsMenuOpen
-            }
+          UiText {
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.strings.t("action.actions")
+            color: actionsButton.open ? card.selectedText : card.foreground
+            opacity: actionsButton.open ? 1.0 : (card.isLight ? 0.78 : 0.74)
+            font.weight: Font.Medium
           }
 
-          MouseArea {
-            id: actionsBtnMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              card.controller.toggleActionsMenu()
-              filterInput.forceActiveFocus()
-            }
-          }
+          Key { label: "⌃K"; accented: actionsButton.open }
         }
       }
     }
   }
 
-  ScopePopover {
+  MenuPopover {
     card: card
-    controller: card.controller
-    strings: card.strings
-    focusTarget: filterInput
+    menu: "scopes"
+    items: card.app.scopeItems
+    title: card.strings.t("scope.pickerTitle")
+    groupTitle: card.strings.t("scope.harnessesTitle")
+    width: Style.space(296)
     anchors.top: parent.top
     anchors.topMargin: card.contentTopInset + card.headerHeight + Style.space(6)
     anchors.right: parent.right
     anchors.rightMargin: card.contentRightInset + Style.space(14)
   }
 
-  ActionsPopover {
+  MenuPopover {
     card: card
-    controller: card.controller
-    focusTarget: filterInput
+    menu: "actions"
+    items: card.app.actionItems
+    width: Style.space(264)
     anchors.bottom: parent.bottom
     anchors.bottomMargin: card.contentBottomInset + card.footerHeight + Style.space(6)
     anchors.right: parent.right

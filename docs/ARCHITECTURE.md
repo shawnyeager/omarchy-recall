@@ -2,10 +2,10 @@
 
 ```
 Super + Shift + R
-  └─ Quickshell Overlay (plugin/qml/RecallOverlay.qml + RecallCard.qml + ScopePopover + ActionsPopover)
+  └─ Quickshell Overlay (plugin/qml/RecallOverlay.qml + RecallCard.qml + MenuPopover.qml)
        ├─ Persistent stdio daemon: `omarchy-recall serve`  (mmap'd RCL1 index, µs JSONL responses)
-       ├─ Live probe (parallel):   `omarchy-recall-live`   (Herdr + T3 SQLite + hc + Hyprland + catalog, ~43 ms)
-       └─ Action dispatcher:       `omarchy-recall-open`   (Herdr focus 3 ms, T3 deep-link, omarchy-agent, Blood clip-get 7 ms)
+       ├─ Live probe (parallel):   `omarchy-recall-live`   (Herdr + T3 SQLite + hc + Hyprland + catalog)
+       └─ Action dispatcher:       `omarchy-recall-open`   (Herdr focus, T3 deep-link, omarchy-agent, clip-get)
 ```
 
 ---
@@ -32,7 +32,7 @@ Where Omarchy does not expose an upstream metadata registry or session-resume fl
 
 - **Transcript discovery & streaming parsers** ([`scanner.blood`](../scanner.blood), [`jsonl.blood`](../jsonl.blood)): Omarchy provides a launcher registry (`omarchy-agent-*.desktop`) but no transcript-path registry, so Recall scans known per-harness roots (honoring `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `DSH_HOME`, and `XDG_DATA_HOME`) using zero-DOM streaming JSONL parsers.
 - **OpenCode & Kilo SQLite WAL FFI** ([`sqlite_bridge.c`](../sqlite_bridge.c), [`sqlite.blood`](../sqlite.blood)): Linked directly against `libsqlite3` in-process. Reads OpenCode v1 (`session`/`part`), OpenCode v2 (`session_v2`/`session_message`/`session_part`), and Kilo (`kilo.db`) in a single read-only transaction with migrated-session deduplication and WAL mtime/size cache invalidation.
-- **T3 Code thread mapping** ([`omarchy-recall-live`](../omarchy-recall-live), [`omarchy-recall-open`](../omarchy-recall-open)): Reads `~/.t3/userdata/statev2.sqlite` read-only with a recursive CTE climbing `parentThreadId` only while `relationshipToParent = 'subagent'` (so forked threads deep-link to the fork itself via `t3code://threads/<env>/<id>`).
+- **T3 Code thread mapping** ([`omarchy-recall-live`](../omarchy-recall-live), [`omarchy-recall-open`](../omarchy-recall-open)): Reads `~/.t3/userdata/statev2.sqlite` read-only, climbing `parentThreadId` only while `relationshipToParent = 'subagent'` (so forked threads deep-link to the fork itself via `t3code://threads/<env>/<id>`).
 - **Direct `--resume` for harnesses outside `omarchy-agent --session`** ([`omarchy-recall-open`](../omarchy-recall-open)): Invokes `grok`, `cursor-agent`, and `devin` directly inside `omarchy-launch-terminal` with matching `org.omarchy.<agent>` app-ids and an anti-vanish shell guard so fast or error exits remain readable.
 - **Binary trigram index (`RCL1`), incremental cache (`RCC1`), and `clip-get`** ([`index.blood`](../index.blood), [`cache.blood`](../cache.blood), [`main.blood`](../main.blood)): Parallel 256-bucket radix trigram builder, AVX2 SIMD byte search, in-place session-distinct top-K ranking, and FNV-1a full-text clipboard lookup resilient to array index shifts.
 
@@ -40,17 +40,16 @@ Where Omarchy does not expose an upstream metadata registry or session-resume fl
 
 ## Benchmarks
 
-Measured on a 16-core Linux workstation against **137,040 indexed documents** (**1.71 GB** raw corpus across 2,261 transcripts, 116,496 files, and 352 clipboard items):
+Measured with v0.2.0 on a 16-core Linux workstation against **137,165 indexed documents** (**1.75 GB** of raw transcripts, files, and clipboard history). Query times are the p50 of `omarchy-recall bench`:
 
 | Operation | Latency |
 |---|---|
-| Scoped query (`@agy bloodshot`) | **20 µs** p50 |
-| Single-term full-corpus query (`bloodshot`) | **115 µs** p50 |
-| Multi-term full-corpus query (`omarchy theme`) | **322 µs** p50 |
-| File-scoped query (`f:hyprland`) | **198 µs** p50 |
-| Empty query (`all` / `grok`) | **0.36–0.83 ms** / **0.28–0.49 ms** |
-| Warm incremental re-index (2,261 transcripts + 116k files + clipboard) | **112 ms** (44 ms scan + 67 ms build) |
-| Cold full index build (1.71 GB raw → 90.8 MB `RCL1` binary) | **201 ms (~8.5 GB/s)** |
-| Live agent discovery (`omarchy-recall-live`, 5 parallel sources) | **43 ms** |
-| Live Herdr pane focus (`herdr agent list \| jq`) | **~3 ms** |
-| Full untruncated clipboard copy (`omarchy-recall clip-get`) | **1.8 ms** binary / **7 ms** end-to-end |
+| Single-term query (`bloodshot`) | **75 µs** |
+| Scoped query (`@agy bloodshot`) | **104 µs** |
+| File-scoped query (`f:hyprland`) | **144 µs** |
+| Multi-term query (`omarchy theme`) | **440 µs** |
+| Empty query (everything / `grok:`) | **462 µs** / **349 µs** |
+| Incremental re-index | **107 ms** |
+| Full index build (1.75 GB raw → 91 MB index) | **158 ms** with files in the page cache, **745 ms** on the first run |
+| Live agent discovery (`omarchy-recall-live`) | **36 ms** |
+| Action dispatch before the target app starts (`omarchy-recall-open`) | **27–43 ms**, mostly Python start-up |

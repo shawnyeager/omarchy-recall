@@ -1,804 +1,317 @@
-/// Unit and end-to-end tests for SIMD byte search, helpers, radix trigram index,
-/// galloping intersection, bounded top-K selection, and mmap queries.
+/// Unit and end-to-end tests: search primitives, transcript parsers, index build, and queries.
 namespace recall
 
-priv fn make_filled_bytes(len: u64, fill: u8) -> Vec<u8> {
-    Vec.filled<u8>(len, fill)
+priv const NOW: i64 = 1_800_000_000
+priv const HOME: str = "/home/user"
+
+priv fn doc(kind: u8, age: i64, title: str, subtitle: str, target: str, body: str) -> DocRecord {
+    let fields = target.split("^")
+    DocRecord {
+        kind, ts_sec: NOW - age, title: title.clone(), subtitle: subtitle.clone(), body: body.clone()
+        target: std.text.join(fields, TARGET_SEP)
+    }
 }
 
-priv fn close_tmp(move t: std.r#test.TempDir) needs { std.sys.Fs } {
-    let _ = (try std.r#test.TempDir.close(move t)).ok()
+priv fn file(age: i64, title: str, dir: str) -> DocRecord {
+    let cwd = dir.replace("~", HOME)
+    doc(KIND_FILE, age, title, dir, "file^^${cwd}^${cwd}/${title}", "")
 }
 
-priv fn close_test_map(move m: std.ReadMap) {
-    let _ = (try std.ReadMap.close(move m)).ok()
+/// A built and mapped index in its own temp dir.
+priv struct TestIndex {
+    tmp: std.r#test.TempDir
+    map: std.ReadMap
+    report: IndexReport
 }
 
-test "find_byte_simd short, medium, and across AVX2 64-byte boundaries" {
-    // Short slice (< 32 bytes)
-    let short: [u8] = "hello world!"
-    assert find_byte_simd(short, 0u64, short.len(), 'h') == 0u64
-    assert find_byte_simd(short, 0u64, short.len(), 'w') == 6u64
-    assert find_byte_simd(short, 0u64, short.len(), '!') == 11u64
-    assert find_byte_simd(short, 0u64, short.len(), 'z') == short.len()
-    assert find_byte_simd(short, 4u64, short.len(), 'o') == 4u64
-    assert find_byte_simd(short, 5u64, short.len(), 'o') == 7u64
-    assert find_byte_simd(short, 5u64, 5u64, 'o') == 5u64
-
-    // Medium slice (48 bytes -> exercises single 32-byte SIMD loop + scalar tail)
-    let med_positions = [0u64, 15u64, 31u64, 32u64, 47u64]
-    for pos in med_positions {
-        let buf = make_filled_bytes(48u64, '.')
-        buf[pos] = 'X'
-        assert find_byte_simd(buf.view_of(), 0u64, 48u64, 'X') == pos
-    }
-    let med_miss = make_filled_bytes(48u64, '.')
-    assert find_byte_simd(med_miss.view_of(), 0u64, 48u64, 'X') == 48u64
-
-    // Long slice (165 bytes -> exercises unrolled 64-byte AVX2 loop, 32-byte tail, and scalar tail)
-    let long_positions = [0u64, 31u64, 32u64, 63u64, 64u64, 65u64, 95u64, 96u64, 127u64, 128u64, 159u64, 164u64]
-    for pos in long_positions {
-        let buf = make_filled_bytes(165u64, 'a')
-        buf[pos] = '\n'
-        assert find_byte_simd(buf.view_of(), 0u64, 165u64, '\n') == pos
-    }
-
-    // Multiple occurrences with non-zero start across 64-byte boundary
-    let multi = make_filled_bytes(150u64, '_')
-    multi[10u64] = '@'
-    multi[70u64] = '@'
-    multi[140u64] = '@'
-    assert find_byte_simd(multi.view_of(), 0u64, 150u64, '@') == 10u64
-    assert find_byte_simd(multi.view_of(), 11u64, 150u64, '@') == 70u64
-    assert find_byte_simd(multi.view_of(), 71u64, 150u64, '@') == 140u64
-    assert find_byte_simd(multi.view_of(), 141u64, 150u64, '@') == 150u64
+priv fn build(move docs: Vec<DocRecord>) -> TestIndex needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("recall-")?
+    errdefer close_tmp(move tmp)
+    let path = tmp.join("index.bin")?
+    let scan = ScanResult { docs: move docs, scanned_bytes: 4096, cache_hits: 7, cache_misses: 3 }
+    let report = build_and_write_index(scan, path, std.sys.Clock.now(), NOW)?
+    TestIndex { map: open_read_map(path)?, tmp: move tmp, report: move report }
 }
 
-test "bytes_find exact substring short and across AVX2 lane boundaries" {
-    let short: [u8] = "omarchy-recall engine"
-    let empty_n: [u8] = ""
-    let single_n: [u8] = "r"
-    let mid_n: [u8] = "recall"
-    let end_n: [u8] = "engine"
-    let miss_n: [u8] = "RECALL"
-    assert bytes_find(short, 3u64, short.len(), empty_n) == .Some(3u64)
-    assert bytes_find(short, 0u64, short.len(), single_n) == .Some(3u64)
-    assert bytes_find(short, 0u64, short.len(), mid_n) == .Some(8u64)
-    assert bytes_find(short, 0u64, short.len(), end_n) == .Some(15u64)
-    assert bytes_find(short, 0u64, short.len(), miss_n) == .None
-    assert bytes_find(short, 0u64, 4u64, mid_n) == .None
-
-    // Long buffer (> 128 bytes) testing matches across 32/64-byte lanes and false first+last pairs
-    let hay = make_filled_bytes(140u64, 'x')
-    let needle: [u8] = "bloodshot"
-    // Place a false candidate matching first ('b') and last ('t') at offset 20
-    hay[20u64] = 'b'
-    hay[28u64] = 't'
-    // Place the true match crossing the 64-byte AVX2 boundary (starts at 60, ends at 68)
-    let k = 0u64
-    while k < needle.len() {
-        hay[60u64 + k] = needle[k]
-        k += 1u64
-    }
-    assert bytes_find(hay.view_of(), 0u64, hay.len(), needle) == .Some(60u64)
-    assert bytes_find(hay.view_of(), 61u64, hay.len(), needle) == .None
-
-    // Match crossing byte 31..32 boundary
-    let hay2 = make_filled_bytes(100u64, 'z')
-    let n2: [u8] = "hyprland"
-    k = 0u64
-    while k < n2.len() {
-        hay2[29u64 + k] = n2[k]
-        k += 1u64
-    }
-    assert bytes_find(hay2.view_of(), 0u64, hay2.len(), n2) == .Some(29u64)
-
-    // Match sitting in the trailing scalar region
-    let hay3 = make_filled_bytes(100u64, 'q')
-    k = 0u64
-    while k < n2.len() {
-        hay3[92u64 + k] = n2[k]
-        k += 1u64
-    }
-    assert bytes_find(hay3.view_of(), 0u64, hay3.len(), n2) == .Some(92u64)
+priv fn close_tmp(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _ = try std.r#test.TempDir.close(move tmp)
 }
 
-test "bytes_find_ci case-insensitive across AVX2 lane boundaries" {
-    let short: [u8] = "Omarchy HYPRLAND Theme"
-    let n_oma: [u8] = "omarchy"
-    let n_hyp: [u8] = "hyprland"
-    let n_thm: [u8] = "theme"
-    let n_miss: [u8] = "waybar"
-    assert bytes_find_ci(short, 0u64, short.len(), n_oma) == .Some(0u64)
-    assert bytes_find_ci(short, 0u64, short.len(), n_hyp) == .Some(8u64)
-    assert bytes_find_ci(short, 0u64, short.len(), n_thm) == .Some(17u64)
-    assert bytes_find_ci(short, 0u64, short.len(), n_miss) == .None
+priv fn close(move t: TestIndex) needs { std.sys.Fs } {
+    let TestIndex { tmp, map, report: _ } = move t
+    close_read_map(move map)
+    close_tmp(move tmp)
+}
 
-    // Long haystack (> 128 bytes) with mixed-case false positive and true cross-boundary hit
-    let hay = make_filled_bytes(150u64, 'A')
-    // False match: 'B' at 12 and 'T' at 20 (middle letters are 'A')
-    hay[12u64] = 'B'
-    hay[20u64] = 'T'
-    // True mixed-case match "BlOoDsHoT" crossing 63..64 boundary (starts at 61)
+priv fn search(t: TestIndex, q: str, limit: u64) -> QueryResponse needs { std.sys.Clock } {
+    query_mapped(t.map.view_of(), q, KIND_ALL, "", limit, NOW)
+}
+
+priv fn source(kind: u8, id: str, label: str, path: str) -> AgentSource {
+    AgentSource { kind, id: id.clone(), label: label.clone(), path: path.clone(), home: HOME }
+}
+
+test "bytes_find_ci matches across SIMD lane boundaries and in the scalar tail" {
+    let short = "Omarchy HYPRLAND Theme"
+    assert bytes_find_ci(short, 0, short.len(), "omarchy") == .Some(0)
+    assert bytes_find_ci(short, 0, short.len(), "hyprland") == .Some(8)
+    assert bytes_find_ci(short, 0, short.len(), "theme") == .Some(17)
+    assert bytes_find_ci(short, 0, short.len(), "waybar") == .None
+
+    // First and last bytes line up at 12, but only 61 is a real match.
+    let hay = Vec.filled<u8>(150, 'A')
+    hay[12] = 'B'
+    hay[20] = 'T'
     let mixed: [u8] = "BlOoDsHoT"
-    let needle: [u8] = "bloodshot"
-    let k = 0u64
-    while k < mixed.len() {
-        hay[61u64 + k] = mixed[k]
-        k += 1u64
-    }
-    assert bytes_find_ci(hay.view_of(), 0u64, hay.len(), needle) == .Some(61u64)
-    assert bytes_find_ci(hay.view_of(), 62u64, hay.len(), needle) == .None
-
-    // True match in scalar tail at end of 150-byte buffer
-    let tail_mixed: [u8] = "OmArChY"
-    let tail_needle: [u8] = "omarchy"
-    k = 0u64
-    while k < tail_mixed.len() {
-        hay[143u64 + k] = tail_mixed[k]
-        k += 1u64
-    }
-    assert bytes_find_ci(hay.view_of(), 0u64, hay.len(), tail_needle) == .Some(143u64)
+    for i in 0..mixed.len() { hay[61 + i] = mixed[i] }
+    assert bytes_find_ci(hay.view_of(), 0, 150, "bloodshot") == .Some(61)
+    assert bytes_find_ci(hay.view_of(), 62, 150, "bloodshot") == .None
+    let tail: [u8] = "OmArChY"
+    for i in 0..tail.len() { hay[143 + i] = tail[i] }
+    assert bytes_find_ci(hay.view_of(), 0, 150, "omarchy") == .Some(143)
 }
 
-test "parse_iso_ts epoch, leap day, ordering, and malformed inputs" {
-    assert parse_iso_ts("1970-01-01T00:00:00Z") == 0i64
-    assert parse_iso_ts("1970-01-01T00:01:05Z") == 65i64
-    assert parse_iso_ts("2024-02-29T12:34:56.789Z") == 1709210096i64
+test "timestamps, paths, and hashing" {
+    assert parse_iso_ts("1970-01-01T00:01:05Z") == 65
+    assert parse_iso_ts("2024-02-29T12:34:56.789Z") == 1709210096
+    for bad in ["", "2026-12-27", "1969-12-31T23:59:59Z", "2026-13-01T00:00:00Z", "abcd-01-01T00:00:00Z"] {
+        assert parse_iso_ts(bad) == 0
+    }
 
-    let t1 = parse_iso_ts("2026-12-27T13:45:24.123Z")
-    let t2 = parse_iso_ts("2026-12-27T13:45:25.000Z")
-    let t3 = parse_iso_ts("2026-12-28T13:45:24.000Z")
-    assert t1 > 1_700_000_000i64
-    assert t2 == t1 + 1i64
-    assert t3 == t1 + 86400i64
-
-    // Invalid inputs return 0
-    assert parse_iso_ts("") == 0i64
-    assert parse_iso_ts("2026-12-27") == 0i64
-    assert parse_iso_ts("1969-12-31T23:59:59Z") == 0i64
-    assert parse_iso_ts("2026-13-01T00:00:00Z") == 0i64
-    assert parse_iso_ts("2026-00-01T00:00:00Z") == 0i64
-    assert parse_iso_ts("2026-01-32T00:00:00Z") == 0i64
-    assert parse_iso_ts("abcd-01-01T00:00:00Z") == 0i64
-}
-
-test "path_basename and shorten_home" {
-    assert path_basename("/home/user/Work/omarchy-recall") == "omarchy-recall"
-    assert path_basename("/home/user/Work/omarchy-recall/") == "omarchy-recall"
-    assert path_basename("/home/user/Work/omarchy-recall///") == "omarchy-recall"
+    assert path_basename("/home/user/Work/recall///") == "recall"
     assert path_basename("README.md") == "README.md"
-    assert path_basename("/") == ""
-
-    assert shorten_home("/home/user/Work/omarchy-recall", "/home/user") == "~/Work/omarchy-recall"
-    assert shorten_home("/home/user", "/home/user") == "~"
-    assert shorten_home("/home/user2/other", "/home/user") == "/home/user2/other"
-    assert shorten_home("/etc/hosts", "/home/user") == "/etc/hosts"
+    assert shorten_home("/home/user/Work/recall", HOME) == "~/Work/recall"
+    assert shorten_home("/home/user", HOME) == "~"
+    assert shorten_home("/home/user2/other", HOME) == "/home/user2/other"
     assert shorten_home("/tmp/test", "") == "/tmp/test"
+
+    assert fnv1a_hex("hello") == "a430d84680aabd0b"
+
+    // `|` is legal in paths and must not shift fields.
+    let packed = pack_target(TargetSpec { proto: "file", id: "", cwd: "/w/a|b", path: "/w/a|b/c|d.lua" })
+    let (proto, id, cwd, path) = unpack_target(packed)
+    assert proto == "file" && id == "" && cwd == "/w/a|b" && path == "/w/a|b/c|d.lua"
 }
 
-test "end-to-end index build, mmap, galloping intersection, filters, empty-body files, and top-K" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("recall-e2e-")?
-        defer close_tmp(move tmp)
-        let index_path = tmp.join("index.bin")?
-        let now_sec = 1_800_000_000i64
-
-        let docs = Vec.new<DocRecord>()
-
-        // Agent & clipboard docs
-        docs.push(DocRecord {
-            kind: KIND_CLAUDE
-            ts_sec: now_sec - 100i64
-            title: "omarchy theme polish"
-            subtitle: "~/Work/omarchy-recall"
-            target: "claude|s1|/home/user/Work/omarchy-recall|/tmp/c1.jsonl"
-            body: "Tweaking omarchy theme colors and rareneedle common layout"
-        })
-        docs.push(DocRecord {
-            kind: KIND_AGY
-            ts_sec: now_sec - 50i64
-            title: "bloodshot compiler optimization"
-            subtitle: "antigravity session"
-            target: "agy|a1|/home/user/Work/bloodshot|/tmp/a1.jsonl"
-            body: "Optimizing bloodshot AVX2 SIMD loops and rareneedle common benchmark"
-        })
-        docs.push(DocRecord {
-            kind: KIND_CODEX
-            ts_sec: now_sec - 300i64
-            title: "omarchy codex audit"
-            subtitle: "~/Work/omarchy"
-            target: "codex|x1|/home/user/Work/omarchy|/tmp/x1.jsonl"
-            body: "Checking codex transcript parser and trigram postings"
-        })
-        docs.push(DocRecord {
-            kind: KIND_CLIP
-            ts_sec: now_sec - 10i64
-            title: "clipboard snippet"
-            subtitle: "clipboard"
-            target: "clip|c1||"
-            body: "omarchy clipboard entry with rareneedle common token"
-        })
-
-        // Empty-body KIND_FILE docs (testing prefix stripping & clean snippet formatting)
-        docs.push(DocRecord {
-            kind: KIND_FILE
-            ts_sec: now_sec - 500i64
-            title: "hyprland.conf"
-            subtitle: "~/.config/hypr"
-            target: "file||/home/user/.config/hypr|/home/user/.config/hypr/hyprland.conf"
-            body: ""
-        })
-        docs.push(DocRecord {
-            kind: KIND_FILE
-            ts_sec: now_sec - 600i64
-            title: "trailing_slash_test.conf"
-            subtitle: "~/.config/hypr/"
-            target: "file||/home/user/.config/hypr|/home/user/.config/hypr/trailing_slash_test.conf"
-            body: ""
-        })
-        docs.push(DocRecord {
-            kind: KIND_FILE
-            ts_sec: now_sec - 700i64
-            title: "bloodshot"
-            subtitle: "~/Work/bloodshot"
-            target: "file||/home/user/Work/bloodshot|/home/user/Work/bloodshot/bloodshot"
-            body: ""
-        })
-        docs.push(DocRecord {
-            kind: KIND_FILE
-            ts_sec: now_sec - 800i64
-            title: "zxcv_unique.txt"
-            subtitle: "~/Work/alpha_proj"
-            target: "file||/home/user/Work/alpha_proj|/home/user/Work/alpha_proj/zxcv_unique.txt"
-            body: ""
-        })
-
-        // Add 120 filler docs containing "common" (so posting("common").len >> posting("rareneedle").len * 4
-        // and multi-word query "rareneedle common" exercises exponential galloping intersection!)
-        let f_i = 0u64
-        while f_i < 120u64 {
-            docs.push(DocRecord {
-                kind: KIND_FILE
-                ts_sec: now_sec - 10000i64 - f_i.to_i64()
-                title: "common_file_${f_i}.txt"
-                subtitle: "~/Work/filler_repo"
-                target: "file||/home/user/Work/filler_repo|/home/user/Work/filler_repo/common_file_${f_i}.txt"
-                body: ""
-            })
-            f_i += 1u64
-        }
-        // Add an exact title match for "common" to verify top-K ranking beats partial matches
-        docs.push(DocRecord {
-            kind: KIND_FILE
-            ts_sec: now_sec - 9000i64
-            title: "common"
-            subtitle: "~/Work/filler_repo"
-            target: "file||/home/user/Work/filler_repo|/home/user/Work/filler_repo/common"
-            body: ""
-        })
-        // Add a late-arriving multi-word title phrase winner after 120 filler docs to verify
-        // branch-and-bound upper-bound pruning never drops a late high-scoring match!
-        docs.push(DocRecord {
-            kind: KIND_FILE
-            ts_sec: now_sec - 8500i64
-            title: "common filler_repo"
-            subtitle: "~/Work/z_late"
-            target: "file||/home/user/Work/z_late|/home/user/Work/z_late/common filler_repo"
-            body: ""
-        })
-
-        let t0 = std.sys.Clock.now()
-        let report = build_and_write_index(
-            docs.view_of(),
-            index_path,
-            4096u64,
-            t0,
-            now_sec,
-            12u64,
-            7u32,
-            3u32,
-        )?
-        assert report.total_docs == docs.len().to_u32()
-        assert report.claude_docs == 1u32
-        assert report.codex_docs == 1u32
-        assert report.agy_docs == 1u32
-        assert report.clip_docs == 1u32
-        assert report.file_docs == 126u32
-        assert report.scan_ms == 12u64
-        assert report.cache_hits == 7u32
-        assert report.cache_misses == 3u32
-        assert report.trigrams > 0u32
-        assert report.postings > 0u64
-        assert report.index_bytes > 80u64
-
-        let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
-        defer close_test_map(move mapped)
-        let data = mapped.view_of()
-
-        // Verify read_stats matches IndexReport
-        let st = read_stats(data, index_path)
-        assert st.total_docs == report.total_docs
-        assert st.trigrams == report.trigrams
-        assert st.claude_docs == 1u32
-        assert st.file_docs == 126u32
-        assert st.built_at_sec == now_sec
-
-        // 1. Single-word query ("bloodshot") — exact title match ranks #1
-        let r_single = query_mapped(data, "bloodshot", KIND_ALL, 10u64, now_sec)
-        assert r_single.hits.len() == 2u64
-        assert r_single.hits[0].title == "bloodshot"
-        assert r_single.hits[0].kind == "file"
-        assert r_single.hits[0].snippet == "~/Work/bloodshot/bloodshot"
-        assert r_single.hits[1].kind == "agy"
-
-        // 2. Multi-word galloping intersection ("rareneedle common") -> exactly 3 hits
-        let r_gallop = query_mapped(data, "rareneedle common", KIND_ALL, 20u64, now_sec)
-        assert r_gallop.candidates == 3u32
-        assert r_gallop.hits.len() == 3u64
-
-        // 3. Inline filters: @claude, @agy, @agent, f:, c:
-        let r_claude = query_mapped(data, "@claude omarchy", KIND_ALL, 10u64, now_sec)
-        assert r_claude.kind == "claude"
-        assert r_claude.hits.len() == 1u64
-        assert r_claude.hits[0].kind == "claude"
-        assert r_claude.hits[0].cwd == "/home/user/Work/omarchy-recall"
-
-        let r_agy = query_mapped(data, "@agy bloodshot", KIND_ALL, 10u64, now_sec)
-        assert r_agy.kind == "agy"
-        assert r_agy.hits.len() == 1u64
-        assert r_agy.hits[0].kind == "agy"
-
-        let r_agent = query_mapped(data, "@agent omarchy", KIND_ALL, 10u64, now_sec)
-        assert r_agent.kind == "agent"
-        assert r_agent.hits.len() == 2u64
-        for h in r_agent.hits {
-            assert h.kind == "claude" || h.kind == "codex" || h.kind == "agy"
-        }
-
-        let r_file = query_mapped(data, "f:hyprland", KIND_ALL, 10u64, now_sec)
-        assert r_file.kind == "file"
-        assert r_file.hits.len() == 1u64
-        assert r_file.hits[0].title == "hyprland.conf"
-        assert r_file.hits[0].snippet == "~/.config/hypr/hyprland.conf"
-
-        // Verify trailing slash subtitle produces no double slash in snippet
-        let r_slash = query_mapped(data, "f:trailing_slash_test", KIND_ALL, 10u64, now_sec)
-        assert r_slash.hits.len() == 1u64
-        assert r_slash.hits[0].snippet == "~/.config/hypr/trailing_slash_test.conf"
-
-        let r_clip = query_mapped(data, "c:clipboard", KIND_ALL, 10u64, now_sec)
-        assert r_clip.kind == "clip"
-        assert r_clip.hits.len() == 1u64
-        assert r_clip.hits[0].kind == "clip"
-
-        // Verify ~/Work/ prefix was stripped from file trigrams while subdir ("alpha_proj") is indexed
-        let r_alpha = query_mapped(data, "alpha_proj", KIND_FILE, 10u64, now_sec)
-        assert r_alpha.hits.len() == 1u64
-        assert r_alpha.hits[0].title == "zxcv_unique.txt"
-        let r_work_prefix = query_mapped(data, "~/w", KIND_FILE, 10u64, now_sec)
-        assert r_work_prefix.hits.len() == 0u64
-
-        // 4. Bounded top-K ordering with limit = 5 across > 120 matching candidates
-        let r_topk = query_mapped(data, "common", KIND_ALL, 5u64, now_sec)
-        assert r_topk.hits.len() == 5u64
-        assert r_topk.hits[0].title == "common"
-        let ti = 0u64
-        while ti + 1u64 < r_topk.hits.len() {
-            assert r_topk.hits[ti].score >= r_topk.hits[ti + 1u64].score
-            ti += 1u64
-        }
-
-        // 4b. Multi-word top-K with late-arriving exact title phrase winner
-        let r_mw_topk = query_mapped(data, "common filler_repo", KIND_ALL, 5u64, now_sec)
-        assert r_mw_topk.hits.len() == 5u64
-        assert r_mw_topk.hits[0].title == "common filler_repo"
-        ti = 0u64
-        while ti + 1u64 < r_mw_topk.hits.len() {
-            assert r_mw_topk.hits[ti].score >= r_mw_topk.hits[ti + 1u64].score
-            ti += 1u64
-        }
-
-        // 5. Empty query recency ordering (clip has +1000 recency boost and is newest!)
-        let r_empty = query_mapped(data, "", KIND_ALL, 4u64, now_sec)
-        assert r_empty.hits.len() == 4u64
-        assert r_empty.hits[0].kind == "clip"
-        assert r_empty.hits[1].kind == "agy"
-        assert r_empty.hits[2].kind == "claude"
-        assert r_empty.hits[3].kind == "codex"
-
-        // 6. Miss returns 0 candidates and empty hits
-        let r_miss = query_mapped(data, "qqqqzzzz9999", KIND_ALL, 10u64, now_sec)
-        assert r_miss.candidates == 0u32
-        assert r_miss.hits.len() == 0u64
+test "inline scopes parse for every spelling" {
+    let cases = [
+        ("Files: x", KIND_FILE, "", "x"), ("f:x", KIND_FILE, "", "x"), ("c:x", KIND_CLIP, "", "x"),
+        ("agents: x", KIND_AGENT, "", "x"), ("claude: x", KIND_CLAUDE, "", "x"), ("@claude x", KIND_CLAUDE, "", "x"),
+        ("codex: x", KIND_CODEX, "", "x"), ("t3: x", KIND_AGY, "", "x"), ("grok: x", KIND_GROK, "", "x"),
+        ("cursor: x", KIND_CURSOR, "", "x"), ("pi: x", KIND_OTHER_AGENT, "pi", "x"),
+        ("deepseek: x", KIND_OTHER_AGENT, "dsh", "x"),
+        ("http://x", KIND_ALL, "", "http://x"),
+        // A multi-byte character straddling the scope length limit.
+        ("aaaaaaaaaaaaaaaaaéaaaa", KIND_ALL, "", "aaaaaaaaaaaaaaaaaéaaaa"),
+        ("@aaaaaaaaaaaaaaaaaéaaaa", KIND_ALL, "", "@aaaaaaaaaaaaaaaaaéaaaa"),
+    ]
+    for (raw, kind, proto, rest) in cases {
+        let (k, p, q) = parse_inline_filter(raw, KIND_ALL, "")
+        assert k == kind && p == proto && q == rest
     }
 }
 
-test "large radix bucket counting-scatter path deduplicates and sorts postings accurately" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("recall-radix-")?
-        defer close_tmp(move tmp)
-        let index_path = tmp.join("radix.bin")?
-        let now_sec = 1_800_000_000i64
-
-        // Emit > 5000 raw trigrams starting with 't' (exceeding RADIX_THRESHOLD = 4096)
-        // including intra-document duplicates ("theme ... theme ... testing ... testing")
-        let docs = Vec.new<DocRecord>()
-        let i = 0u64
-        while i < 450u64 {
-            let extra = if i == 17u64 || i == 250u64 || i == 449u64 { "target_zebra" } else { "target_plain" }
-            docs.push(DocRecord {
-                kind: KIND_CLAUDE
-                ts_sec: now_sec - i.to_i64()
-                title: "theme_title_${i}"
-                subtitle: "testing_sub"
-                target: "claude|r${i}|/tmp|/tmp/r${i}.jsonl"
-                body: "theme testing turbo trigram token theme testing turbo ${extra} thread"
-            })
-            i += 1u64
-        }
-
-        let t0 = std.sys.Clock.now()
-        let report = build_and_write_index(
-            docs.view_of(),
-            index_path,
-            65536u64,
-            t0,
-            now_sec,
-            1u64,
-            0u32,
-            1u32,
-        )?
-        assert report.total_docs == 450u32
-        assert report.trigrams > 20u32
-
-        let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
-        defer close_test_map(move mapped)
-        let data = mapped.view_of()
-
-        // Query hitting both the large 't' radix bucket and a rare term ("target_zebra")
-        let r = query_mapped(data, "theme target_zebra", KIND_ALL, 10u64, now_sec)
-        assert r.candidates == 3u32
-        assert r.hits.len() == 3u64
-        // Verify newest (doc 17) is first and doc 449 is last (strictly deduplicated, no duplicates!)
-        assert r.hits[0].title == "theme_title_17"
-        assert r.hits[1].title == "theme_title_250"
-        assert r.hits[2].title == "theme_title_449"
-
-        // Query matching all 450 docs once each -> exact candidate count 450 (zero duplicates!)
-        let r_all = query_mapped(data, "testing", KIND_ALL, 10u64, now_sec)
-        assert r_all.candidates == 450u32
-        assert r_all.hits.len() == 10u64
-    }
-}
-
-test "empty index handles build, stats, and queries gracefully" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("recall-empty-")?
-        defer close_tmp(move tmp)
-        let index_path = tmp.join("empty.bin")?
-        let docs = Vec.new<DocRecord>()
-        let t0 = std.sys.Clock.now()
-        let report = build_and_write_index(
-            docs.view_of(),
-            index_path,
-            0u64,
-            t0,
-            1_800_000_000i64,
-            0u64,
-            0u32,
-            0u32,
-        )?
-        assert report.total_docs == 0u32
-        assert report.trigrams == 0u32
-        assert report.index_bytes == 80u64
-
-        let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
-        defer close_test_map(move mapped)
-        let st = read_stats(mapped.view_of(), index_path)
-        assert st.total_docs == 0u32
-        let r1 = query_mapped(mapped.view_of(), "", KIND_ALL, 10u64, 1_800_000_000i64)
-        assert r1.hits.len() == 0u64
-        let r2 = query_mapped(mapped.view_of(), "omarchy", KIND_ALL, 10u64, 1_800_000_000i64)
-        assert r2.hits.len() == 0u64
-    }
-}
-
-test "markdown cleaning and per-session deduplication" {
+test "agent text is unwrapped and stripped of markdown" {
     let md = "### Summary\n- Fixed **[Recall.qml](file:///home/user/Recall.qml)** and `index.blood`\n![shot](/tmp/s.png)"
     let clean = clean_agent_text(md)
     assert clean == "Summary\n• Fixed Recall.qml and index.blood\nshot"
     assert make_title(clean) == "Summary"
     assert clean_agent_text("<CONTEXT_SUMMARY>foo</CONTEXT_SUMMARY>") == ""
-    assert clean_agent_text("<t3_code_instructions>ignore</t3_code_instructions><user_request>Real prompt</user_request><runtime_info>meta</runtime_info>") == "Real prompt"
-
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("recall-dedup-")?
-        defer close_tmp(move tmp)
-        let index_path = tmp.join("dedup.bin")?
-        let now_sec = 1_800_000_000i64
-        let docs = Vec.new<DocRecord>()
-        let i = 0u64
-        while i < 6u64 {
-            docs.push(DocRecord {
-                kind: KIND_CLAUDE
-                ts_sec: now_sec - i.to_i64()
-                title: "flood turn ${i}"
-                subtitle: "Claude · ~/Work/alpha"
-                target: "claude|same_sess|/home/user/Work/alpha|/tmp/a.jsonl"
-                body: "hyprland flood message number ${i}"
-            })
-            i += 1u64
-        }
-        docs.push(DocRecord {
-            kind: KIND_AGY
-            ts_sec: now_sec - 100i64
-            title: "other session"
-            subtitle: "Antigravity · ~/Work/beta"
-            target: "agy|other_sess|/home/user/Work/beta|/tmp/b.jsonl"
-            body: "hyprland config note in beta"
-        })
-        let t0 = std.sys.Clock.now()
-        let _ = build_and_write_index(docs.view_of(), index_path, 1024u64, t0, now_sec, 1u64, 0u32, 1u32)?
-        let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
-        defer close_test_map(move mapped)
-
-        let r_empty = query_mapped(mapped.view_of(), "", KIND_ALL, 5u64, now_sec)
-        assert r_empty.hits.len() == 2u64
-        assert r_empty.hits[0].title == "flood turn 0"
-        assert r_empty.hits[1].title == "other session"
-
-        let r_q = query_mapped(mapped.view_of(), "hyprland", KIND_ALL, 5u64, now_sec)
-        assert r_q.hits.len() == 2u64
-    }
-}
-
-test "target packing handles pipe chars, codex dedup, claude sessionId, and clipboard full-text hash" {
-    // Pipe characters inside legal file paths must never corrupt unpacked fields.
-    let packed = pack_target(TargetSpec { proto: "file", id: "", cwd: "/home/user/Work/a|b", path: "/home/user/Work/a|b/foo|bar.lua" })
-    let (proto, sid, cwd, path) = unpack_target(packed)
-    assert proto == "file"
-    assert sid == ""
-    assert cwd == "/home/user/Work/a|b"
-    assert path == "/home/user/Work/a|b/foo|bar.lua"
-
-    // Codex rollout (with cwd+path) and history.jsonl (empty cwd+path) deduplicate cleanly in top-K.
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("recall-codex-dedup-")?
-        defer close_tmp(move tmp)
-        let index_path = tmp.join("codex.bin")?
-        let now_sec = 1_800_000_000i64
-        let cdocs_dedup: Vec<DocRecord> = [
-            DocRecord {
-                kind: KIND_CODEX
-                ts_sec: now_sec - 10i64
-                title: "limits per session rollout"
-                subtitle: "Codex · ~/Work/alpha"
-                target: pack_target(TargetSpec { proto: "codex", id: "01a16f6a-2ee1-71d3-8007-01a9a83538ae", cwd: "/home/user/Work/alpha", path: "/tmp/r.jsonl" })
-                body: "Checking limits per session in codex rollout"
-            },
-            DocRecord {
-                kind: KIND_CODEX
-                ts_sec: now_sec - 20i64
-                title: "limits per session history"
-                subtitle: "Codex"
-                target: pack_target(TargetSpec { proto: "codex", id: "01a16f6a-2ee1-71d3-8007-01a9a83538ae", cwd: "", path: "" })
-                body: "Checking limits per session in codex history"
-            },
-        ]
-        let t0 = std.sys.Clock.now()
-        let _ = build_and_write_index(cdocs_dedup.view_of(), index_path, 512u64, t0, now_sec, 1u64, 0u32, 1u32)?
-        let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
-        defer close_test_map(move mapped)
-        let rc = query_mapped(mapped.view_of(), "codex: limits per session", KIND_ALL, 10u64, now_sec)
-        assert rc.hits.len() == 1u64
-        assert rc.hits[0].cwd == "/home/user/Work/alpha"
-    }
-
-    // Claude JSONL extracts real sessionId UUID even when filename is a sidecar agent hash.
-    let claude_jsonl: [u8] = "{\"type\":\"user\",\"sessionId\":\"d678a627-8717-45df-9238-fd967caeb577\",\"cwd\":\"/home/user/Work/acme\",\"timestamp\":\"2026-12-27T10:00:00Z\",\"message\":{\"content\":\"Check omarchy recall bindings\"}}\n"
-    let cdocs = parse_claude_jsonl(claude_jsonl, "/home/user/.claude/projects/p/subagents/agent-abc123.jsonl", "/home/user", 1798400000i64)
-    assert cdocs.len() == 1u64
-    let (cp, csid, ccwd, _) = unpack_target(cdocs[0].target)
-    assert cp == "claude"
-    assert csid == "d678a627-8717-45df-9238-fd967caeb577"
-    assert ccwd == "/home/user/Work/acme"
-
-    // Clipboard parser hashes FULL untruncated text beyond MAX_BODY_LEN and preserves valid UTF-8 preview.
-    let long_buf = std.bytes.Bytes.with_capacity(2400u64)
-    long_buf.push_str("[{\"type\":\"text\",\"text\":\"")
-    let r = 0u64
-    while r < 400u64 {
-        long_buf.push_str("alpha—")
-        r += 1u64
-    }
-    long_buf.push_str("\"}]")
-    let clip_docs = parse_clipboard_json(long_buf.view_of(), 1798400000i64)
-    assert clip_docs.len() == 1u64
-    let (kp, khash, _, klen) = unpack_target(clip_docs[0].target)
-    assert kp == "clip"
-    assert khash.len() == 16u64
-    assert klen == "3200"
-    assert clip_docs[0].body.len() > 1000u64
-    assert clip_docs[0].body.len() <= 1400u64
-
-    // Expected FNV-1a 64-bit hash of `"hello"` is 0xa430d84680aabd0b.
-    let hello: [u8] = "hello"
-    assert u64_to_hex16(fnv1a_64_bytes(14695981039346656037u64, hello)) == "a430d84680aabd0b"
-
-    // Natural colon prefixes parse case-insensitively across every scope and Omarchy agent harness.
-    let (k_files, _, q_files) = parse_inline_filter("Files: bindings.lua", KIND_ALL, "")
-    assert k_files == KIND_FILE && q_files == "bindings.lua"
-    let (k_agents, _, q_agents) = parse_inline_filter("agents: omarchy", KIND_ALL, "")
-    assert k_agents == KIND_AGENT && q_agents == "omarchy"
-    let (k_claude, _, q_claude) = parse_inline_filter("claude: acme", KIND_ALL, "")
-    assert k_claude == KIND_CLAUDE && q_claude == "acme"
-    let (k_codex, _, q_codex) = parse_inline_filter("codex: pdf", KIND_ALL, "")
-    assert k_codex == KIND_CODEX && q_codex == "pdf"
-    let (k_agy, _, q_agy) = parse_inline_filter("t3: bloodshot", KIND_ALL, "")
-    assert k_agy == KIND_AGY && q_agy == "bloodshot"
-    let (k_grok, _, q_grok) = parse_inline_filter("grok: steam", KIND_ALL, "")
-    assert k_grok == KIND_GROK && q_grok == "steam"
-    let (k_cursor, _, q_cursor) = parse_inline_filter("cursor: compound", KIND_ALL, "")
-    assert k_cursor == KIND_CURSOR && q_cursor == "compound"
-    let (k_pi, p_pi, q_pi) = parse_inline_filter("pi: kernel", KIND_ALL, "")
-    assert k_pi == KIND_OTHER_AGENT && p_pi == "pi" && q_pi == "kernel"
-    let (k_clip, _, q_clip) = parse_inline_filter("clip: vercel", KIND_ALL, "")
-    assert k_clip == KIND_CLIP && q_clip == "vercel"
-
-    // Grok URL-decoded cwd + user_query extraction + synthetic_reason skip.
-    let grok_raw: [u8] = "{\"type\":\"user\",\"synthetic_reason\":\"skills\",\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>ignore</system-reminder>\"}]}\n{\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<user_query>\\nFix external display hook for Steam\\n</user_query>\"}]}\n{\"type\":\"assistant\",\"content\":\"I will inspect the Hyprland monitor config first.\"}\n"
-    let grok_docs = parse_grok_jsonl(grok_raw, "/home/user/.grok/sessions/%2Fhome%2Fuser%2FWork/01a0980f-c2ad-7ca3-a572-5f5227d6f145/chat_history.jsonl", "/home/user", 1700000000i64)
-    assert grok_docs.len() == 2u64
-    let (gp, gsid, gcwd, _) = unpack_target(grok_docs[0].target)
-    assert gp == "grok" && gsid == "01a0980f-c2ad-7ca3-a572-5f5227d6f145" && gcwd == "/home/user/Work"
-    assert grok_docs[0].title == "Fix external display hook for Steam"
-
-    // Cursor transcript extraction + project slug workspace mapping.
-    let cur_raw: [u8] = "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<timestamp>Mon</timestamp>\\n<user_query>\\nAudit the billing webhook handler\\n</user_query>\"}]}}\n"
-    let cur_docs = parse_cursor_jsonl(cur_raw, "/home/user/.cursor/projects/home-user-Work-acme/agent-transcripts/b14fe46e-2047-440d-a3b2-7e6ee56fc0bf/b14fe46e-2047-440d-a3b2-7e6ee56fc0bf.jsonl", "/home/user", 1700000000i64)
-    assert cur_docs.len() == 1u64
-    let (cp, csid, ccwd, _) = unpack_target(cur_docs[0].target)
-    assert cp == "cursor" && csid == "b14fe46e-2047-440d-a3b2-7e6ee56fc0bf" && ccwd == "/home/user/Work/acme"
-    assert cur_docs[0].title == "Audit the billing webhook handler"
-
-    // OpenCode SQLite binary record decoder round-trip.
-    let oc_buf = std.bytes.Bytes.with_capacity(256u64)
-    oc_buf.push_u32_le(9u32)
-    oc_buf.push_str("ses_oc_42")
-    let oc_cwd = "/home/user/Work/anomaly"
-    oc_buf.push_u32_le(oc_cwd.len().to_u32())
-    oc_buf.push_str(oc_cwd)
-    oc_buf.push_u64_le(1798400000u64)
-    let oc_msg = "Refactor OpenCode SQLite WAL reader in Blood"
-    oc_buf.push_u32_le(oc_msg.len().to_u32())
-    oc_buf.push_str(oc_msg)
-    let oc_docs = decode_opencode_records(oc_buf.view_of(), SqliteSourceSpec {
-        db_path: "/home/user/.local/share/opencode/opencode.db"
-        home: "/home/user"
-        agent_id: "opencode"
-        label: "OpenCode"
-    })
-    assert oc_docs.len() == 1u64
-    let (op, osid, ocwd, _) = unpack_target(oc_docs[0].target)
-    assert op == "opencode" && osid == "ses_oc_42" && ocwd == "/home/user/Work/anomaly"
-    assert oc_docs[0].title == "Refactor OpenCode SQLite WAL reader in Blood"
-    assert oc_docs[0].subtitle == "OpenCode · ~/Work/anomaly"
-}
-
-test "regression: 18-byte UTF-8 boundary, session-distinct top-K, bad UTF-8 skip, slash args, clip-get" {
-    // 1. P0-1: Query exceeding 18 bytes with a multi-byte UTF-8 char straddling byte 18 must NEVER trap.
-    let (k1, p1, q1) = parse_inline_filter("aaaaaaaaaaaaaaaaaéaaaa", KIND_ALL, "")
-    assert k1 == KIND_ALL && p1 == "" && q1 == "aaaaaaaaaaaaaaaaaéaaaa"
-    let (k2, p2, q2) = parse_inline_filter("@aaaaaaaaaaaaaaaaaéaaaa", KIND_ALL, "")
-    assert k2 == KIND_ALL && p2 == "" && q2 == "@aaaaaaaaaaaaaaaaaéaaaa"
-    let (k3, p3, q3) = parse_inline_filter("deepseek: reasoning", KIND_ALL, "")
-    assert k3 == KIND_OTHER_AGENT && p3 == "dsh" && q3 == "reasoning"
-
-    // 2. P1-7 & Grok reminder stripping: extract <command-args> and strip leading <system-reminder>.
-    let slash_msg = "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>audit sqlite wal locking</command-args>"
-    assert clean_agent_text(slash_msg) == "audit sqlite wal locking"
-    let rem_msg = "<system-reminder>internal context</system-reminder>\nPlease fix the cursor jump"
-    assert clean_agent_text(rem_msg) == "Please fix the cursor jump"
     assert clean_agent_text("<system-reminder>only reminder</system-reminder>") == ""
+    assert clean_agent_text("<system-reminder>internal</system-reminder>\nPlease fix the cursor jump") == "Please fix the cursor jump"
+    assert clean_agent_text("<t3_code_instructions>ignore</t3_code_instructions><user_request>Real prompt</user_request><runtime_info>meta</runtime_info>") == "Real prompt"
+    assert clean_agent_text("<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>audit sqlite wal locking</command-args>") == "audit sqlite wal locking"
+}
 
-    // 3. P1-5: One invalid UTF-8 OpenCode record skips ONLY that row and keeps all later rows.
-    let bad_buf = std.bytes.Bytes.with_capacity(256u64)
-    // Record 1 (valid)
-    bad_buf.push_u32_le(4u32); bad_buf.push_str("ses1")
-    bad_buf.push_u32_le(4u32); bad_buf.push_str("/tmp")
-    bad_buf.push_u64_le(1798400001u64)
-    bad_buf.push_u32_le(20u32); bad_buf.push_str("First valid question")
-    // Record 2 (invalid UTF-8 bytes 0xED 0xA0 0x80 = lone surrogate in text)
-    bad_buf.push_u32_le(4u32); bad_buf.push_str("ses2")
-    bad_buf.push_u32_le(4u32); bad_buf.push_str("/tmp")
-    bad_buf.push_u64_le(1798400002u64)
-    bad_buf.push_u32_le(12u32)
-    bad_buf.push_str("bad "); bad_buf.push_byte(0xEDu8); bad_buf.push_byte(0xA0u8); bad_buf.push_byte(0x80u8); bad_buf.push_str(" text")
-    // Record 3 (valid)
-    bad_buf.push_u32_le(4u32); bad_buf.push_str("ses3")
-    bad_buf.push_u32_le(4u32); bad_buf.push_str("/tmp")
-    bad_buf.push_u64_le(1798400003u64)
-    bad_buf.push_u32_le(21u32); bad_buf.push_str("Third valid question!")
+test "transcripts resolve session, workspace, and text per agent" {
+    // The sessionId field wins over a sidecar's file name.
+    let claude = r#"{"type":"user","sessionId":"d678a627-8717-45df-9238-fd967caeb577","cwd":"/home/user/Work/acme","timestamp":"2026-12-27T10:00:00Z","message":{"content":"Check omarchy recall bindings"}}"#
+    let docs = parse_transcript(claude, source(KIND_CLAUDE, "claude", "Claude", "/home/user/.claude/projects/p/agent-abc123.jsonl"), 5)
+    assert docs.len() == 1
+    assert docs[0].ts_sec == parse_iso_ts("2026-12-27T10:00:00Z")
+    assert docs[0].subtitle == "Claude · ~/Work/acme"
+    let (proto, id, cwd, _) = unpack_target(docs[0].target)
+    assert proto == "claude" && id == "d678a627-8717-45df-9238-fd967caeb577" && cwd == "/home/user/Work/acme"
 
-    let decoded = decode_opencode_records(bad_buf.view_of(), SqliteSourceSpec {
-        db_path: "/tmp/opencode.db", home: "/home/user", agent_id: "opencode", label: "OpenCode"
-    })
-    assert decoded.len() == 2u64
-    assert decoded[0].title == "First valid question"
-    assert decoded[1].title == "Third valid question!"
+    // Grok: workspace from the percent-encoded directory, synthetic turns skipped.
+    let grok = r#"{"type":"user","synthetic_reason":"skills","content":[{"type":"text","text":"Pretend this is a skill listing"}]}
+{"type":"user","content":[{"type":"text","text":"<user_query>\nFix external display hook for Steam\n</user_query>"}]}
+{"type":"assistant","content":"I will inspect the Hyprland monitor config first."}
+"#
+    docs = parse_transcript(grok, source(KIND_GROK, "grok", "Grok", "/home/user/.grok/sessions/%2Fhome%2Fuser%2FWork/01a0980f-c2ad/chat_history.jsonl"), 5)
+    assert docs.len() == 2
+    assert docs[0].title == "Fix external display hook for Steam"
+    let (gproto, gid, gcwd, _) = unpack_target(docs[0].target)
+    assert gproto == "grok" && gid == "01a0980f-c2ad" && gcwd == "/home/user/Work"
 
-    // 4. clip-get: find_clipboard_by_hash returns exact untruncated UTF-8 bytes past MAX_BODY_LEN.
-    let clip_json = std.bytes.Bytes.with_capacity(4096u64)
-    clip_json.push_str("[{\"type\":\"text\",\"text\":\"first short\"},{\"type\":\"text\",\"text\":\"line1\\n\\u2014\\uD83D\\uDE80")
-    let rep = 0u64
-    while rep < 300u64 {
-        clip_json.push_str("payload-")
-        rep += 1u64
+    // Cursor: workspace from the project slug.
+    let cursor = r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Mon</timestamp>\n<user_query>\nAudit the billing webhook handler\n</user_query>"}]}}"#
+    docs = parse_transcript(cursor, source(KIND_CURSOR, "cursor", "Cursor", "/home/user/.cursor/projects/home-user-Work-acme/agent-transcripts/b14fe46e/b14fe46e.jsonl"), 5)
+    assert docs.len() == 1
+    assert docs[0].title == "Audit the billing webhook handler"
+    let (cproto, cid, ccwd, _) = unpack_target(docs[0].target)
+    assert cproto == "cursor" && cid == "b14fe46e" && ccwd == "/home/user/Work/acme"
+}
+
+test "OpenCode records decode, skipping only the one with invalid UTF-8" {
+    let buf = std.bytes.Bytes.new()
+    for (id, text) in [("ses1", "First valid question"), ("ses2", "bad"), ("ses3", "Third valid question!")] {
+        push_str(mut buf, id)
+        push_str(mut buf, "/home/user/Work/anomaly")
+        buf.push_u64_le(1798400001)
+        if text == "bad" {
+            buf.push_u32_le(12)
+            buf.push_str("text ")
+            for b in [0xEDu8, 0xA0, 0x80] { buf.push_byte(b) } // lone surrogate
+            buf.push_str(" bad")
+        } else {
+            push_str(mut buf, text)
+        }
     }
-    clip_json.push_str("END\"}]")
-    let cdocs = parse_clipboard_json(clip_json.view_of(), 1798400000i64)
-    assert cdocs.len() == 2u64
-    let (_, want_hash, _, raw_len_s) = unpack_target(cdocs[1].target)
-    let .Some(exact_bytes) = find_clipboard_by_hash(clip_json.view_of(), want_hash) else {
-        assert false
-        return
-    }
-    assert "${exact_bytes.len()}" == raw_len_s
-    assert exact_bytes.len() > 2400u64
-    let exact_str = (try std.text.from_utf8_slice(exact_bytes.view_of())).ok() ?? ""
-    assert exact_str.starts_with("line1\n—🚀payload-")
-    assert exact_str.ends_with("payload-END")
+    let docs = decode_opencode_records(buf.view_of(), source(KIND_OTHER_AGENT, "opencode", "OpenCode", "/tmp/opencode.db"))
+    assert docs.len() == 2
+    assert docs[0].title == "First valid question"
+    assert docs[0].subtitle == "OpenCode · ~/Work/anomaly"
+    assert docs[1].title == "Third valid question!"
+    let (proto, id, cwd, _) = unpack_target(docs[0].target)
+    assert proto == "opencode" && id == "ses1" && cwd == "/home/user/Work/anomaly"
+}
 
-    // 5. P1-2: Session-distinct top-K never comes back short when a few sessions have many turns.
+test "clipboard previews are capped but copying restores the full text" {
+    let json = r#"[{"type":"text","text":"first short"},{"type":"text","text":"line1\n\u2014\uD83D\uDE80PAYLOAD"}]"#.replace("PAYLOAD", "${"payload—".repeat(300)}END")
+    let docs = parse_clipboard_json(json, NOW)
+    assert docs.len() == 2
+    assert docs[1].body.len() > 1000 && docs[1].body.len() <= 1400
+    let (proto, hash, _, len) = unpack_target(docs[1].target)
+    assert proto == "clip" && hash.len() == 16
+    let bytes = find_clipboard_by_hash(json, hash) ?? []
+    assert "${bytes.len()}" == len
+    let text = (try std.text.from_utf8_slice(bytes.view_of())).ok() ?? ""
+    assert text.starts_with("line1\n—🚀payload—")
+    assert text.ends_with("payload—END")
+}
+
+test "queries: ranking, scopes, snippets, and top-K" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("recall-distinct-")?
-        defer close_tmp(move tmp)
-        let index_path = tmp.join("distinct.bin")?
-        let now_sec = 1_800_000_000i64
+        let docs: Vec<DocRecord> = [
+            doc(KIND_CLAUDE, 100, "omarchy theme polish", "Claude · ~/Work/recall", "claude^s1^/home/user/Work/recall^/tmp/c1.jsonl", "Tweaking omarchy theme colors and rareneedle common layout"),
+            doc(KIND_AGY, 50, "bloodshot compiler optimization", "Antigravity", "agy^a1^/home/user/Work/bloodshot^/tmp/a1.jsonl", "Optimizing bloodshot SIMD loops and rareneedle common benchmark"),
+            doc(KIND_CODEX, 300, "omarchy codex audit", "Codex · ~/Work/omarchy", "codex^x1^/home/user/Work/omarchy^/tmp/x1.jsonl", "Checking codex transcript parser and trigram postings"),
+            doc(KIND_CLIP, 10, "clipboard snippet", "Clipboard", "clip^c1^^", "omarchy clipboard entry with rareneedle common token"),
+            file(500, "hyprland.conf", "~/.config/hypr"),
+            doc(KIND_FILE, 600, "trailing_slash_test.conf", "~/.config/hypr/", "file^^^", ""),
+            file(700, "bloodshot", "~/Work/bloodshot"),
+            file(800, "zxcv_unique.txt", "~/Work/alpha_proj"),
+        ]
+        // Enough "common" files that intersecting "rareneedle common" gallops.
+        for i in 0..120i64 { docs.push(file(10_000 + i, "common_file_${i}.txt", "~/Work/filler_repo")) }
+        // Late winners that pruning must not drop.
+        docs.push(file(9000, "common", "~/Work/filler_repo"))
+        docs.push(file(8500, "common filler_repo", "~/Work/z_late"))
+
+        let t = build(move docs)?
+        defer close(move t)
+        assert t.report.claude_docs == 1 && t.report.codex_docs == 1 && t.report.agy_docs == 1
+        assert t.report.clip_docs == 1 && t.report.file_docs == 126
+        assert t.report.cache_hits == 7 && t.report.cache_misses == 3
+        let st = read_stats(t.map.view_of(), "x")
+        assert st.total_docs == 130 && st.trigrams == t.report.trigrams && st.file_docs == 126
+        assert st.built_at_sec == NOW && st.index_bytes == t.report.index_bytes
+
+        let r = search(t, "bloodshot", 10)
+        assert r.hits.len() == 2
+        assert r.hits[0].kind == "file" && r.hits[0].snippet == "~/Work/bloodshot/bloodshot"
+        assert r.hits[1].kind == "agy"
+
+        r = search(t, "rareneedle common", 20)
+        assert r.candidates == 3 && r.hits.len() == 3
+
+        r = search(t, "@claude omarchy", 10)
+        assert r.kind == "claude" && r.hits.len() == 1
+        assert r.hits[0].badge == "CLAUDE" && r.hits[0].cwd == "/home/user/Work/recall"
+        r = search(t, "@agent omarchy", 10)
+        assert r.kind == "agent" && r.hits.len() == 2
+        r = search(t, "c:clipboard", 10)
+        assert r.hits.len() == 1 && r.hits[0].kind == "clip"
+        r = search(t, "f:hyprland", 10)
+        assert r.hits.len() == 1 && r.hits[0].snippet == "~/.config/hypr/hyprland.conf"
+        r = search(t, "f:trailing_slash_test", 10)
+        assert r.hits[0].snippet == "~/.config/hypr/trailing_slash_test.conf"
+
+        // The shared ~/Work/ prefix is not indexed, but the directory under it is.
+        r = search(t, "f:alpha_proj", 10)
+        assert r.hits.len() == 1 && r.hits[0].title == "zxcv_unique.txt"
+        assert search(t, "f:~/w", 10).hits.is_empty()
+
+        for q in ["common", "common filler_repo"] {
+            r = search(t, q, 5)
+            assert r.hits.len() == 5
+            assert r.hits[0].title == q
+            for i in 1..r.hits.len() { assert r.hits[i - 1].score >= r.hits[i].score }
+        }
+
+        r = search(t, "", 4)
+        assert r.hits.len() == 4
+        assert r.hits[0].kind == "clip" && r.hits[1].kind == "agy" && r.hits[2].kind == "claude" && r.hits[3].kind == "codex"
+
+        r = search(t, "qqqqzzzz9999", 10)
+        assert r.candidates == 0 && r.hits.is_empty()
+    }
+}
+
+test "postings are sorted and free of duplicates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let docs = Vec.new<DocRecord>()
-
-        // 3 noisy sessions with 25 turns each + 12 single-turn sessions = 15 distinct sessions.
-        let s = 0u64
-        while s < 3u64 {
-            let turn = 0u64
-            while turn < 25u64 {
-                docs.push(DocRecord {
-                    kind: KIND_CLAUDE
-                    ts_sec: now_sec - (s * 30u64 + turn).to_i64()
-                    title: "noisy session ${s} turn ${turn}"
-                    subtitle: "Claude · ~/Work/a"
-                    target: pack_target(TargetSpec { proto: "claude", id: "noisy-${s}", cwd: "/home/user/Work/a", path: "/tmp/n${s}.jsonl" })
-                    body: "commonword noisy session ${s} turn ${turn}"
-                })
-                turn += 1u64
-            }
-            s += 1u64
+        for i in 0..2500i64 { // more than one build chunk
+            let extra = if i == 17 || i == 250 || i == 2449 { "target_zebra" } else { "target_plain" }
+            docs.push(doc(KIND_CLAUDE, i, "theme_title_${i}", "testing_sub", "claude^r${i}^/tmp^/tmp/r.jsonl", "theme testing trigram token theme testing ${extra}"))
         }
-        let u = 0u64
-        while u < 12u64 {
-            docs.push(DocRecord {
-                kind: KIND_CLAUDE
-                ts_sec: now_sec - 500i64 - u.to_i64()
-                title: "unique session ${u}"
-                subtitle: "Claude · ~/Work/b"
-                target: pack_target(TargetSpec { proto: "claude", id: "uniq-${u}", cwd: "/home/user/Work/b", path: "/tmp/u${u}.jsonl" })
-                body: "commonword unique session ${u}"
-            })
-            u += 1u64
+        let t = build(move docs)?
+        defer close(move t)
+        let r = search(t, "theme target_zebra", 10)
+        assert r.candidates == 3 && r.hits.len() == 3
+        assert r.hits[0].title == "theme_title_17" && r.hits[1].title == "theme_title_250" && r.hits[2].title == "theme_title_2449"
+        assert search(t, "testing", 10).candidates == 2500
+    }
+}
+
+test "results hold one hit per session and still fill the limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let docs = Vec.new<DocRecord>()
+        for s in 0..3i64 {
+            for turn in 0..25i64 { docs.push(doc(KIND_CLAUDE, s * 30 + turn, "noisy ${s} turn ${turn}", "Claude", "claude^noisy-${s}^/w/a^/tmp/n", "commonword")) }
         }
+        for u in 0..12i64 { docs.push(doc(KIND_CLAUDE, 500 + u, "unique ${u}", "Claude", "claude^uniq-${u}^/w/b^/tmp/u", "commonword")) }
+        // The same Codex session from its rollout and from history.jsonl.
+        docs.push(doc(KIND_CODEX, 600, "limits per session rollout", "Codex", "codex^01a16f6a^/w/alpha^/tmp/r.jsonl", "limits per session"))
+        docs.push(doc(KIND_CODEX, 9000, "limits per session history", "Codex", "codex^01a16f6a^^", "limits per session"))
+        let t = build(move docs)?
+        defer close(move t)
+        assert search(t, "claude: commonword", 12).hits.len() == 12
+        assert search(t, "claude:", 12).hits.len() == 12
+        assert search(t, "claude: commonword", 999_999_999).hits.len() == 15
+        assert search(t, "", 5).hits[0].title == "noisy 0 turn 0"
+        let r = search(t, "codex: limits per session", 10)
+        assert r.hits.len() == 1 && r.hits[0].cwd == "/w/alpha"
 
-        let t0 = std.sys.Clock.now()
-        let _ = build_and_write_index(docs.view_of(), index_path, 4096u64, t0, now_sec, 1u64, 0u32, 1u32)?
-        let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(index_path))?
-        defer close_test_map(move mapped)
+        let agents = read_agents(t.map.view_of()).agents
+        assert agents.len() == 2
+        assert agents[0].id == "claude" && agents[0].sessions == 15 && agents[0].docs == 87
+        assert agents[1].id == "codex" && agents[1].sessions == 1 && agents[1].docs == 2
+    }
+}
 
-        let r = query_mapped(mapped.view_of(), "claude: commonword", KIND_ALL, 12u64, now_sec)
-        assert r.hits.len() == 12u64
-        let r_empty = query_mapped(mapped.view_of(), "", KIND_CLAUDE, 12u64, now_sec)
-        assert r_empty.hits.len() == 12u64
-        // Huge --limit must clamp cleanly without trapping.
-        let r_huge = query_mapped(mapped.view_of(), "claude: commonword", KIND_ALL, 999999999u64, now_sec)
-        assert r_huge.hits.len() == 15u64
+test "empty and foreign index files answer without hits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = build([])?
+        defer close(move t)
+        assert t.report.total_docs == 0 && t.report.trigrams == 0 && t.report.index_bytes == 80
+        assert search(t, "", 10).hits.is_empty()
+        assert search(t, "omarchy", 10).hits.is_empty()
+
+        let junk = Vec.filled<u8>(200, 'x')
+        assert query_mapped(junk.view_of(), "omarchy", KIND_ALL, "", 10, NOW).hits.is_empty()
+        assert read_stats(junk.view_of(), "x").total_docs == 0
+        assert read_agents(junk.view_of()).agents.is_empty()
     }
 }

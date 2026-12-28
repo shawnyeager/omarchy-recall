@@ -1,1099 +1,527 @@
-/// Zero-DOM, byte-level streaming JSONL extractors for Claude Code, Codex,
-/// Antigravity/T3 Code, and Omarchy clipboard history.
+/// Zero-DOM streaming extractors for agent JSONL transcripts and Omarchy clipboard history.
 namespace recall
 
-priv const MAX_BODY_LEN: u64 = 1400u64
-priv const MAX_TITLE_LEN: u64 = 180u64
+priv const MAX_BODY_LEN: u64 = 1400
+priv const MAX_TITLE_LEN: u64 = 180
+priv const MIN_LINE_LEN: u64 = 24
+priv const MAX_LINE_LEN: u64 = 262_144
 
-@inline
-priv fn utf8_seq_len(lead: u8) -> u64 {
-    if lead < 0x80u8 { 1u64 }
-    else if (lead & 0xE0u8) == 0xC0u8 { 2u64 }
-    else if (lead & 0xF0u8) == 0xE0u8 { 3u64 }
-    else if (lead & 0xF8u8) == 0xF0u8 { 4u64 }
-    else { 1u64 }
+/// How one side of a conversation is recognised and read in a harness's JSONL.
+priv struct Role {
+    marks: Vec<str>  // any one present selects this role
+    skip: str = ""   // present: drop the line (tool results, synthetic turns)
+    fields: Vec<str> // first one present holds the text
+    slack: u64       // raw bytes read past MAX_BODY_LEN, since cleaning shortens the text
 }
 
-@inline
-priv fn finish_utf8_str(move out: std.bytes.Bytes) -> str {
-    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+/// What differs between harness formats. Everything else is one shared loop.
+priv struct Dialect {
+    roles: Vec<Role>          // first matching role wins
+    require: Vec<str> = []    // all must be present
+    ts_key: str = r#""timestamp":"#
+    id_keys: Vec<str> = []    // session id fields; empty when the path identifies the session
 }
 
-@overflow(wrap)
+priv const TEXT: str = r#""text":"#
+priv const CONTENT: str = r#""content":"#
+priv const TYPE_USER: str = r#""type":"user""#
+priv const TYPE_ASST: str = r#""type":"assistant""#
+priv const ROLE_USER: str = r#""role":"user""#
+priv const ROLE_ASST: str = r#""role":"assistant""#
+priv const TOOL_RESULT: str = r#""tool_result""#
+priv const SESSION_ID: str = r#""sessionId":"#
+
+priv fn dialect(kind: u8) -> Dialect {
+    match kind {
+        1 => Dialect { // Claude Code
+            roles: [
+                Role { marks: [TYPE_USER], skip: TOOL_RESULT, fields: [CONTENT, TEXT], slack: 220 },
+                Role { marks: [TYPE_ASST], fields: [TEXT], slack: 120 },
+            ]
+            id_keys: [SESSION_ID]
+        }
+        2 => Dialect { // Codex rollout
+            roles: [Role { marks: [ROLE_USER, ROLE_ASST], fields: [TEXT], slack: 200 }]
+            require: [r#""type":"response_item""#, r#""type":"message""#]
+            id_keys: [r#""id":"#]
+        }
+        3 => Dialect { // Antigravity / T3 Code
+            roles: [Role { marks: [r#""type":"USER_INPUT""#, r#""type":"PLANNER_RESPONSE""#], fields: [CONTENT], slack: 1200 }]
+            ts_key: r#""created_at":"#
+        }
+        7 => Dialect { // Grok CLI
+            roles: [
+                Role { marks: [TYPE_USER], skip: r#""synthetic_reason""#, fields: [TEXT, CONTENT], slack: 600 },
+                Role { marks: [TYPE_ASST], fields: [CONTENT, TEXT], slack: 200 },
+            ]
+        }
+        8 => Dialect { // Cursor
+            roles: [Role { marks: [ROLE_USER, ROLE_ASST], fields: [TEXT], slack: 400 }]
+        }
+        _ => Dialect { // Pi, Copilot, Qwen, Kimi, Devin, Hermes, ...
+            roles: [Role { marks: [ROLE_USER, TYPE_USER, ROLE_ASST, TYPE_ASST], skip: TOOL_RESULT, fields: [TEXT, CONTENT], slack: 250 }]
+            id_keys: [SESSION_ID, r#""id":"#]
+        }
+    }
+}
+
+/// Which agent a transcript belongs to, and where it lives.
+pub struct AgentSource {
+    pub kind: u8
+    pub id: str
+    pub label: str
+    pub path: str
+    pub home: str
+}
+
+pub fn AgentSource.subtitle(src: AgentSource, cwd: str) -> str {
+    if cwd.is_empty() { src.label.clone() } else { "${src.label} · ${shorten_home(cwd, src.home)}" }
+}
+
+pub fn AgentSource.target(src: AgentSource, session_id: str, cwd: str) -> str {
+    pack_target(TargetSpec { proto: src.id.clone(), id: session_id.clone(), cwd: cwd.clone(), path: src.path.clone() })
+}
+
+/// Parse any supported agent transcript into one `DocRecord` per user or assistant turn.
+pub fn parse_transcript(data: [u8], src: AgentSource, fallback_ts: i64) -> Vec<DocRecord> {
+    let out = Vec.new<DocRecord>()
+    let d = dialect(src.kind)
+    let (session_id, cwd) = identity_from_path(data, src)
+    let need_id = d.id_keys.len() > 0
+    let need_cwd = need_id
+    let subtitle = src.subtitle(cwd)
+    let target = src.target(session_id, cwd)
+
+    let n = data.len()
+    let next = 0u64
+    while next < n {
+        let start = next
+        let end = std.bytes.find_byte(data, start, n, '\n')
+        next = end + 1
+        if end - start <= MIN_LINE_LEN || end - start >= MAX_LINE_LEN { continue }
+
+        if need_cwd {
+            if str_field(data, start, end, r#""cwd":"#, 200) is .Some(c) {
+                if c.starts_with("/") {
+                    cwd = move c
+                    need_cwd = false
+                    subtitle = src.subtitle(cwd)
+                    target = src.target(session_id, cwd)
+                }
+            }
+        }
+        if need_id {
+            if first_field(data, start, end, d.id_keys, 80) is .Some(id) {
+                if id.len() >= 12 {
+                    session_id = move id
+                    need_id = false
+                    target = src.target(session_id, cwd)
+                }
+            }
+        }
+
+        if (d.require.any { mark => !has(data, start, end, mark) }) { continue }
+        for role in d.roles {
+            if !(role.marks.any { mark => has(data, start, end, mark) }) { continue }
+            if !role.skip.is_empty() && has(data, start, end, role.skip) { break }
+            if first_field(data, start, end, role.fields, MAX_BODY_LEN + role.slack) is .Some(raw) {
+                if agent_doc(src.kind, fallback_ts, raw, subtitle, target) is .Some(doc) {
+                    let ts = parse_iso_ts(str_field(data, start, end, d.ts_key, 32) ?? "")
+                    if ts > 0 { doc.ts_sec = ts }
+                    out.push(move doc)
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+/// Clean one agent message into a `DocRecord`, or `.None` when nothing worth indexing is left.
+pub fn agent_doc(kind: u8, ts_sec: i64, raw_text: str, subtitle: str, target: str) -> Option<DocRecord> {
+    let cleaned = clean_agent_text(raw_text)
+    if cleaned.len() < 8 { return .None }
+    let body = truncate(cleaned, MAX_BODY_LEN)
+    let title = make_title(body)
+    if title.len() < 4 { return .None }
+    .Some(DocRecord { kind, ts_sec, title: move title, subtitle: subtitle.clone(), target: target.clone(), body: move body })
+}
+
+/// Session id and workspace as far as the file's location (or an Antigravity header) reveals them.
+priv fn identity_from_path(data: [u8], src: AgentSource) -> (str, str) {
+    let path = src.path
+    let name = path_basename(path)
+    if src.kind == KIND_AGY {
+        let id = after(path, "/brain/") ?? move name
+        return (id.split("/")[0].clone(), detect_agy_workspace(data, src.home))
+    }
+    if src.kind == KIND_GROK {
+        // ~/.grok/sessions/<percent-encoded cwd>/<session id>/chat_history.jsonl
+        let session_dir = parent_dir(path)
+        let cwd = ""
+        std.enc.push_percent_decode_lossy(mut cwd, path_basename(parent_dir(session_dir)))
+        return (path_basename(session_dir), if cwd.starts_with("/") { move cwd } else { "" })
+    }
+    let id = if name.ends_with(".jsonl") { name[0..name.len() - 6].clone() } else { move name }
+    if src.kind == KIND_CURSOR { return (move id, cursor_workspace(path, src.home)) }
+    (move id, "")
+}
+
+priv fn parent_dir(path: str) -> str {
+    (try std.path.parent(path)).ok() ?? ""
+}
+
+/// The rest of `s` after the first `marker`.
+priv fn after(s: str, marker: str) -> Option<str> {
+    let .Ok(at) = try s.find(marker) else { return .None }
+    .Some(s[at + marker.len()..s.len()].clone())
+}
+
+/// Map `~/.cursor/projects/<slug>/...` back to a workspace: `home-user-Work-app` is `~/Work/app`.
+priv fn cursor_workspace(path: str, home: str) -> str {
+    let .Some(rest) = after(path, "/.cursor/projects/") else { return "" }
+    let slug = "-${rest.split("/")[0]}"
+    let home_slug = home.replace("/", "-")
+    if slug == home_slug { return home.clone() }
+    if slug.starts_with("${home_slug}-Work-") { return "${home}/Work/${slug[home_slug.len() + 6..slug.len()]}" }
+    if slug.starts_with("${home_slug}-") { return "${home}/${slug[home_slug.len() + 1..slug.len()]}" }
+    ""
+}
+
+/// Extract a workspace path starting at `at` up to the first path terminator.
+priv fn scan_path_token(data: [u8], at: u64, limit: u64) -> str {
+    let stops: [u8] = "\"') \\\n\r:`,]>"
+    let i = at
+    while i < limit && std.bytes.find_byte(stops, 0, stops.len(), data[i]) == stops.len() { i += 1 }
+    (try std.text.from_utf8_slice(data[at..i])).ok() ?? ""
+}
+
+/// Workspace of an Antigravity transcript: its `Command Working Directory:` header unless that is
+/// an ephemeral T3 scratch dir, else the first `~/Work/<repo>` it mentions.
+priv fn detect_agy_workspace(data: [u8], home: str) -> str {
+    let end = std.num.min(data.len(), 65536)
+    let header = "Command Working Directory: "
+    let at = std.bytes.find(data, 0, end, header)
+    if at < end {
+        let dir = scan_path_token(data, at + header.len(), end)
+        if dir.starts_with("/") && !dir.contains("/.t3/scratch") { return move dir }
+    }
+    let work = "${home}/Work/"
+    let at_work = std.bytes.find(data, 0, end, work)
+    if at_work < end {
+        let repo = scan_path_token(data, at_work + work.len(), end).split("/")[0].clone()
+        if !repo.is_empty() { return "${work}${repo}" }
+    }
+    ""
+}
+
+/// Parse `~/.codex/history.jsonl` (`{"session_id","text","ts"}`).
+pub fn parse_codex_history(data: [u8]) -> Vec<DocRecord> {
+    let out = Vec.new<DocRecord>()
+    let n = data.len()
+    let next = 0u64
+    while next < n {
+        let start = next
+        let end = std.bytes.find_byte(data, start, n, '\n')
+        next = end + 1
+        let .Some(raw) = str_field(data, start, end, r#""text":"#, MAX_BODY_LEN) else { continue }
+        let body = clean_agent_text(raw)
+        if body.len() < 4 { continue }
+        let ts_key = r#""ts":"#
+        let ts_at = std.num.min(std.bytes.find(data, start, end, ts_key) + ts_key.len(), end)
+        out.push(DocRecord {
+            kind: KIND_CODEX
+            ts_sec: (try std.bytes.parse_u64(data[0..end], 10, mut ts_at)).ok().unwrap_or(0).to_i64()
+            title: make_title(body)
+            subtitle: "Codex"
+            target: pack_target(TargetSpec { proto: "codex", id: str_field(data, start, end, r#""session_id":"#, 80) ?? "", cwd: "", path: "" })
+            body: move body
+        })
+    }
+    out
+}
+
+/// Decode the string value following `key` (e.g. `"text":`) in `data[start..end]`.
+priv fn str_field(data: [u8], start: u64, end: u64, key: str, max_out: u64) -> Option<str> {
+    let at = std.bytes.find(data, start, end, key)
+    if at >= end { return .None }
+    let i = skip_blanks(data, at + key.len(), end)
+    if i >= end || data[i] != '"' { return .None }
+    .Some(decode_preview(data, i + 1, end, max_out))
+}
+
+priv fn first_field(data: [u8], start: u64, end: u64, keys: Vec<str>, max_out: u64) -> Option<str> {
+    for key in keys {
+        let value = str_field(data, start, end, key, max_out)
+        if value.is_some() { return move value }
+    }
+    .None
+}
+
+priv fn skip_blanks(data: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && (data[i] == ' ' || data[i] == '\t') { i += 1 }
+    i
+}
+
 priv fn parse_hex4(data: [u8], pos: u64) -> u32 {
     let acc = 0u32
-    let k = 0u64
-    while k < 4u64 {
-        let ch = data[pos + k]
-        let d: u32 = if ch >= '0' && ch <= '9' { (ch - '0').to_u32() }
-            else if ch >= 'a' && ch <= 'f' { (ch - 'a').to_u32() + 10u32 }
-            else if ch >= 'A' && ch <= 'F' { (ch - 'A').to_u32() + 10u32 }
-            else { 0u32 }
-        acc = (acc << 4u32) | d
-        k += 1u64
-    }
+    for k in 0..4u64 { acc = acc * 16 + (std.enc.hex_nibble(data[pos + k]) ?? 0).to_u32() }
     acc
 }
 
-/// Fast-skip from `pos` to the byte immediately after the unescaped closing `"` using AVX2 SIMD.
+/// Unescape the JSON string at `pos` (just past its opening quote) for display: keeps line breaks
+/// (at most two in a row), collapses other whitespace, and stops at `max_out` bytes of valid UTF-8.
 @overflow(wrap)
-priv fn skip_json_str_tail(data: [u8], pos: u64, str_start: u64, end: u64) -> u64 {
+priv fn decode_preview(data: [u8], pos: u64, end: u64, max_out: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(max_out + 4)
     let i = pos
-    while i < end {
-        let q = find_byte_simd(data, i, end, '"')
-        if q >= end { return end }
-        let bs = 0u64
-        let k = q
-        while k > str_start && data[k - 1u64] == '\\' {
-            bs += 1u64
-            k -= 1u64
-        }
-        if (bs & 1u64) == 0u64 {
-            return q + 1u64
-        }
-        i = q + 1u64
-    }
-    end
-}
-
-/// Unescape a JSON string starting right after the opening `"` at `pos` inside `data[..end]`.
-/// Preserves single line breaks for readable previews while collapsing redundant whitespace,
-/// capping output at `max_out` bytes (always valid UTF-8).
-@overflow(wrap)
-priv fn decode_json_str(data: [u8], pos: u64, end: u64, max_out: u64, need_next_pos: bool) -> (str, u64) {
-    let cap = if max_out < 64u64 { 64u64 } else { max_out + 4u64 }
-    let out = std.bytes.Bytes.with_capacity(cap)
-    let i = pos
-    let prev_space = true
-    let prev_nl = 0u8
-    while i < end {
-        if out.len() >= max_out {
-            let next_i = if need_next_pos { skip_json_str_tail(data, i, pos, end) } else { i }
-            return (finish_utf8_str(move out), next_i)
-        }
-        // Bulk-copy contiguous runs of plain printable ASCII characters.
+    let after_space = true
+    let newlines = 0u64
+    while i < end && out.len() < max_out {
+        // Bulk-copy runs of plain printable ASCII.
         let run_start = i
-        let budget = max_out - out.len()
-        let run_limit = if end - i < budget { end } else { i + budget }
-        while i < run_limit {
-            let ch = data[i]
-            if ch <= 0x20u8 || ch >= 0x7Fu8 || ch == '"' || ch == '\\' { break }
-            i += 1u64
-        }
+        let run_limit = std.num.min(end, i + (max_out - out.len()))
+        while i < run_limit && data[i] > 0x20 && data[i] < 0x7F && data[i] != '"' && data[i] != '\\' { i += 1 }
         if i > run_start {
             out.push_bytes(data[run_start..i])
-            prev_space = false
-            prev_nl = 0u8
+            after_space = false
+            newlines = 0
             continue
         }
         let c = data[i]
-        if c == '"' {
-            return (finish_utf8_str(move out), i + 1u64)
-        }
+        if c == '"' { break }
+        let len = 1u64
         if c == '\\' {
-            if i + 1u64 >= end { i += 1u64; continue }
-            let esc = data[i + 1u64]
-            i += 2u64
-            if esc == 'n' {
-                if out.len() > 0u64 && prev_nl < 2u8 {
-                    out.push_byte('\n')
-                    prev_nl += 1u8
-                    prev_space = true
-                }
-            } else if esc == 'r' || esc == 't' {
-                if !prev_space { out.push_byte(' '); prev_space = true }
-            } else if esc == '"' || esc == '\\' || esc == '/' {
-                out.push_byte(esc)
-                prev_space = false
-                prev_nl = 0u8
-            } else if esc == 'u' && i + 4u64 <= end {
+            if i + 1 >= end { break }
+            c = data[i + 1]
+            i += 2
+            if c == 'n' { c = '\n' }
+            else if c == 'r' || c == 't' { c = ' ' }
+            else if c == 'u' && i + 4 <= end {
                 let code = parse_hex4(data, i)
-                i += 4u64
-                if code >= 0x20u32 && code < 0x7Fu32 {
-                    out.push_byte(code.to_u8())
-                    prev_space = (code == 0x20u32)
-                    prev_nl = 0u8
-                } else if !prev_space {
-                    out.push_byte(' ')
-                    prev_space = true
-                }
+                c = if code >= 0x20 && code < 0x7F { code.to_u8() } else { ' ' }
+                i += 4
             }
-            continue
+            else if c != '"' && c != '\\' && c != '/' { continue }
+        } else {
+            len = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { 1 }
+            i += len
         }
         if c == '\n' {
-            if out.len() > 0u64 && prev_nl < 2u8 {
+            if out.len() > 0 && newlines < 2 {
                 out.push_byte('\n')
-                prev_nl += 1u8
-                prev_space = true
+                newlines += 1
+                after_space = true
             }
-            i += 1u64
-            continue
-        }
-        if c == ' ' || c == '\t' || c == '\r' {
-            if !prev_space { out.push_byte(' '); prev_space = true }
-            i += 1u64
-            continue
-        }
-        if c < 0x20u8 { i += 1u64; continue }
-        let seq_len = utf8_seq_len(c)
-        if i + seq_len <= end {
-            if out.len() + seq_len <= max_out {
-                out.push_bytes(data[i..i + seq_len])
-                prev_space = false
-                prev_nl = 0u8
-                i += seq_len
-            } else {
-                let next_i = if need_next_pos { skip_json_str_tail(data, i, pos, end) } else { i }
-                return (finish_utf8_str(move out), next_i)
-            }
-        } else {
-            i += 1u64
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            if !after_space { out.push_byte(' ') }
+            after_space = true
+        } else if c >= 0x20 {
+            if len == 1 { out.push_byte(c) }
+            else if i <= end && out.len() + len <= max_out { out.push_bytes(data[i - len..i]) }
+            else { break }
+            after_space = false
+            newlines = 0
         }
     }
-    (finish_utf8_str(move out), end)
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
 }
 
-/// Find `"<key>":"..."` inside `data[start..end]` and decode its string value.
-@overflow(wrap)
-priv fn extract_str_field(data: [u8], start: u64, end: u64, key_pat: [u8], max_out: u64) -> Option<str> {
-    let .Some(at) = bytes_find(data, start, end, key_pat) else { return .None }
-    let i = at + key_pat.len()
-    while i < end && (data[i] == ' ' || data[i] == '\t') { i += 1u64 }
-    if i >= end || data[i] != '"' { return .None }
-    let (s, _) = decode_json_str(data, i + 1u64, end, max_out, false)
-    .Some(move s)
-}
-
-/// Find an unsigned/signed integer field like `"ts":176...` inside `data[start..end]`.
-@overflow(wrap)
-priv fn extract_i64_field(data: [u8], start: u64, end: u64, key_pat: [u8]) -> Option<i64> {
-    let .Some(at) = bytes_find(data, start, end, key_pat) else { return .None }
-    let i = at + key_pat.len()
-    while i < end && (data[i] == ' ' || data[i] == '\t') { i += 1u64 }
-    if i >= end { return .None }
-    let neg = false
-    if data[i] == '-' { neg = true; i += 1u64 }
-    let acc = 0i64
-    let digits = 0u64
-    while i < end && data[i] >= '0' && data[i] <= '9' {
-        acc = acc * 10i64 + (data[i] - '0').to_i64()
-        digits += 1u64
-        i += 1u64
-    }
-    if digits == 0u64 { return .None }
-    .Some(if neg { -acc } else { acc })
-}
-
-/// Strip markdown links `[label](url)` -> `label`, bold `**`, heading `###`, and harness noise
-/// so every title and preview reads like clean human prose.
+/// Drop markdown syntax: `[label](url)` and `![alt](url)` keep their label, headings, quotes,
+/// bold, and backticks lose their markers, and `- ` bullets become `• `.
 @overflow(wrap)
 priv fn strip_markdown(raw: str) -> str {
     let b: [u8] = raw
     let n = b.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i = 0u64
-    let at_line_start = true
+    let line_start = true
     while i < n {
         let ch = b[i]
-        // Strip leading markdown heading hashes / blockquote markers at line start.
-        if at_line_start {
-            if ch == '#' || ch == '>' {
-                while i < n && (b[i] == '#' || b[i] == '>' || b[i] == ' ') { i += 1u64 }
-                continue
-            }
-            if ch == '-' && i + 1u64 < n && b[i + 1u64] == ' ' {
-                out.push_str("• ")
-                i += 2u64
-                at_line_start = false
-                continue
-            }
+        let peek = if i + 1 < n { b[i + 1] } else { 0 }
+        if line_start && (ch == '#' || ch == '>') {
+            while i < n && (b[i] == '#' || b[i] == '>' || b[i] == ' ') { i += 1 }
+            continue
         }
-        // Convert markdown images `![alt](url)` and links `[label](url)` -> `label`.
-        if ch == '!' && i + 1u64 < n && b[i + 1u64] == '[' {
-            let close_br = find_byte_simd(b, i + 2u64, n, ']')
-            if close_br < n && close_br + 1u64 < n && b[close_br + 1u64] == '(' {
-                let close_par = find_byte_simd(b, close_br + 2u64, n, ')')
-                if close_par < n && close_par - close_br < 260u64 {
-                    out.push_bytes(b[i + 2u64..close_br])
-                    i = close_par + 1u64
-                    at_line_start = false
+        if line_start && ch == '-' && peek == ' ' {
+            out.push_str("• ")
+            i += 2
+            line_start = false
+            continue
+        }
+        if ch == '[' || (ch == '!' && peek == '[') {
+            let label = if ch == '[' { i + 1 } else { i + 2 }
+            let close = std.bytes.find_byte(b, label, n, ']')
+            if close + 1 < n && b[close + 1] == '(' {
+                let paren = std.bytes.find_byte(b, close + 2, n, ')')
+                if paren < n && paren - close < 260 {
+                    out.push_bytes(b[label..close])
+                    i = paren + 1
+                    line_start = false
                     continue
                 }
             }
         }
-        if ch == '[' {
-            let close_br = find_byte_simd(b, i + 1u64, n, ']')
-            if close_br < n && close_br + 1u64 < n && b[close_br + 1u64] == '(' {
-                let close_par = find_byte_simd(b, close_br + 2u64, n, ')')
-                if close_par < n && close_par - close_br < 260u64 {
-                    out.push_bytes(b[i + 1u64..close_br])
-                    i = close_par + 1u64
-                    at_line_start = false
-                    continue
-                }
-            }
+        if ch == '*' && peek == '*' { i += 2; continue }
+        if ch != '`' {
+            out.push_byte(ch)
+            line_start = ch == '\n'
         }
-        // Drop `**` bold markers and inline backticks.
-        if ch == '*' && i + 1u64 < n && b[i + 1u64] == '*' {
-            i += 2u64
-            continue
-        }
-        if ch == '`' {
-            i += 1u64
-            continue
-        }
-        out.push_byte(ch)
-        at_line_start = (ch == '\n')
-        i += 1u64
+        i += 1
     }
-    finish_utf8_str(move out).trim()
+    ((try std.bytes.Bytes.into_str(move out)).ok() ?? "").trim()
 }
 
-/// Strip noisy harness wrappers (`<t3_code_instructions>...<user_request>`, `<runtime_info>`, etc.)
-/// so indexed snippets surface the real human message.
-priv fn clean_agent_text(raw: str) -> str {
+/// Messages that open with one of these are harness plumbing, not conversation.
+priv const NOISE_PREFIXES: [str; 16] = [
+    "<SYSTEM_MESSAGE>", "<user_info>", "<CONTEXT_SUMMARY>", "<task-notification>", "<local-command-",
+    "<command-name>", "<command-message>", "This session is being continued", "# AGENTS.md",
+    "You are Codex", "You are Grok", "<environment_context>", "<permissions instructions>",
+    "<collaboration_mode>", "<t3_code_instructions>", "SubagentHandback(",
+]
+
+/// Unwrap harness envelopes so titles and previews show what the person or agent actually said.
+/// Returns `""` for pure plumbing.
+pub fn clean_agent_text(raw: str) -> str {
     let s = raw.trim()
-    let sb: [u8] = s
-    if bytes_find(sb, 0u64, sb.len(), "<user_request>") is .Some(pos) {
-        let after = pos + 14u64
-        if bytes_find(sb, after, sb.len(), "</user_request>") is .Some(end_pos) {
-            s = s[after..end_pos].trim()
-        } else {
-            s = s[after..sb.len()].trim()
-        }
-    } else if bytes_find(sb, 0u64, sb.len(), "<USER_REQUEST>") is .Some(pos) {
-        let after = pos + 14u64
-        if bytes_find(sb, after, sb.len(), "</USER_REQUEST>") is .Some(end_pos) {
-            s = s[after..end_pos].trim()
-        } else {
-            s = s[after..sb.len()].trim()
-        }
-    } else if bytes_find(sb, 0u64, sb.len(), "<user_query>") is .Some(pos) {
-        let after = pos + 12u64
-        if bytes_find(sb, after, sb.len(), "</user_query>") is .Some(end_pos) {
-            s = s[after..end_pos].trim()
-        } else {
-            s = s[after..sb.len()].trim()
-        }
-    } else if bytes_find(sb, 0u64, sb.len(), "<command-args>") is .Some(pos) {
-        let after = pos + 14u64
-        if bytes_find(sb, after, sb.len(), "</command-args>") is .Some(end_pos) {
-            s = s[after..end_pos].trim()
-        } else {
-            s = s[after..sb.len()].trim()
+    for tag in ["user_request", "USER_REQUEST", "user_query", "command-args"] {
+        if after(s, "<${tag}>") is .Some(inner) {
+            let end = (try inner.find("</${tag}>")).ok() ?? inner.len()
+            s = inner[0..end].trim()
+            break
         }
     }
     if s.starts_with("[T3 Code:") {
-        let tb: [u8] = s
-        let br = find_byte_simd(tb, 0u64, tb.len(), ']')
-        if br < tb.len() {
-            s = s[br + 1u64..tb.len()].trim()
-        }
+        if after(s, "]") is .Some(rest) { s = rest.trim() }
     }
-    // Strip leading closed <system-reminder>...</system-reminder> or <timestamp>...</timestamp> blocks
-    // while preserving any human prompt that follows them.
     while s.starts_with("<system-reminder>") || s.starts_with("<timestamp>") {
-        let sb_lead: [u8] = s
-        if s.starts_with("<system-reminder>") {
-            if bytes_find(sb_lead, 17u64, sb_lead.len(), "</system-reminder>") is .Some(end_pos) {
-                s = s[end_pos + 18u64..sb_lead.len()].trim()
-            } else {
-                return ""
-            }
-        } else if bytes_find(sb_lead, 11u64, sb_lead.len(), "</timestamp>") is .Some(end_pos) {
-            s = s[end_pos + 12u64..sb_lead.len()].trim()
-        } else {
-            return ""
-        }
+        let close = if s.starts_with("<timestamp>") { "</timestamp>" } else { "</system-reminder>" }
+        let .Some(rest) = after(s, close) else { return "" }
+        s = rest.trim()
     }
-    let sb2: [u8] = s
-    if bytes_find(sb2, 0u64, sb2.len(), "<runtime_info>") is .Some(rt_pos) {
-        s = s[0u64..rt_pos].trim()
+    for tail in ["<runtime_info>", "<ADDITIONAL_METADATA>"] {
+        if (try s.find(tail)) is .Ok(at) { s = s[0..at].trim() }
     }
-    let sb3: [u8] = s
-    if bytes_find(sb3, 0u64, sb3.len(), "<ADDITIONAL_METADATA>") is .Some(md_pos) {
-        s = s[0u64..md_pos].trim()
-    }
-    if s.starts_with("<system-reminder>") || s.starts_with("<SYSTEM_MESSAGE>")
-        || s.starts_with("<user_info>") || s.starts_with("<timestamp>")
-        || s.starts_with("<CONTEXT_SUMMARY>") || s.starts_with("<task-notification>")
-        || s.starts_with("<local-command-") || s.starts_with("<command-name>")
-        || s.starts_with("<command-message>") || s.starts_with("This session is being continued")
-        || s.starts_with("# AGENTS.md") || s.starts_with("You are Codex") || s.starts_with("You are Grok")
-        || s.starts_with("<environment_context>") || s.starts_with("<permissions instructions>")
-        || s.starts_with("<collaboration_mode>") || s.starts_with("<t3_code_instructions>")
-        || s.starts_with("SubagentHandback(") {
-        return ""
+    for prefix in NOISE_PREFIXES {
+        if s.starts_with(prefix) { return "" }
     }
     strip_markdown(s)
 }
 
-/// Build a clean single-line title from the first line/sentence of `body` (zero `↳` prefix noise).
+/// Cut `s` to at most `max` bytes on a character boundary.
+priv fn truncate(s: str, max: u64) -> str {
+    s[0..(if s.len() > max { s.floor_char_boundary(max) } else { s.len() })].clone()
+}
+
+/// First line of `body`, capped for display.
 priv fn make_title(body: str) -> str {
-    let b: [u8] = body
-    let n = b.len()
-    let nl = find_byte_simd(b, 0u64, n, '\n')
-    let line_end = if nl < n { nl } else { n }
-    let limit = if line_end > MAX_TITLE_LEN { body.floor_char_boundary(MAX_TITLE_LEN) } else { line_end }
-    body[0u64..limit].trim()
+    let line_end = (try body.find("\n")).ok() ?? body.len()
+    truncate(body[0..line_end], MAX_TITLE_LEN).trim()
 }
 
-priv fn strip_jsonl_suffix(name: str) -> str {
-    if name.ends_with(".jsonl") { name[0u64..name.len() - 6u64].clone() } else { name.clone() }
-}
-
-/// Cap body length at `MAX_BODY_LEN` on a valid UTF-8 character boundary.
-pub fn cap_body(move cleaned: str) -> str {
-    let cap_end = if cleaned.len() > MAX_BODY_LEN { cleaned.floor_char_boundary(MAX_BODY_LEN) } else { cleaned.len() }
-    if cap_end == cleaned.len() { move cleaned } else { cleaned[0u64..cap_end].clone() }
-}
-
-/// Clean an agent message, extract its ISO timestamp if valid, and append a `DocRecord`.
-priv fn push_agent_doc(
-    mut out: Vec<DocRecord>, kind: u8, data: [u8], line_start: u64, line_end: u64,
-    ts_pat: [u8], fallback_ts: i64, raw_text: str, subtitle: str, target: str,
-) {
-    let cleaned = clean_agent_text(raw_text)
-    if cleaned.len() < 8u64 { return }
-    let ts = fallback_ts
-    if extract_str_field(data, line_start, line_end, ts_pat, 32u64) is .Some(ts_s) {
-        let parsed = parse_iso_ts(ts_s)
-        if parsed > 0i64 { ts = parsed }
-    }
-    let body = cap_body(move cleaned)
-    let title = make_title(body)
-    if title.len() < 4u64 { return }
-    out.push(DocRecord {
-        kind, ts_sec: ts, title: move title, subtitle: subtitle.clone(), target: target.clone(), body: move body
-    })
-}
-
-/// Parse a Claude Code JSONL transcript (`~/.claude/projects/<proj>/<uuid>.jsonl`).
+/// Decode the JSON string at `pos` exactly, with no truncation. Returns its bytes and the
+/// position after the closing quote.
 @overflow(wrap)
-pub fn parse_claude_jsonl(data: [u8], path: str, home: str, fallback_ts: i64) -> Vec<DocRecord> {
-    let out = Vec.new<DocRecord>()
-    let base = path_basename(path)
-    let session_id = strip_jsonl_suffix(base)
-    let session_cwd = ""
-    let proj = "Claude"
-    let target = pack_target(TargetSpec { proto: "claude", id: session_id.clone(), cwd: "", path: path.clone() })
-    let have_json_sid = false
-
-    let pat_user: [u8] = "\"type\":\"user\""
-    let pat_asst: [u8] = "\"type\":\"assistant\""
-    let pat_cwd: [u8] = "\"cwd\":"
-    let pat_sid: [u8] = "\"sessionId\":"
-    let pat_ts: [u8] = "\"timestamp\":"
-    let pat_content: [u8] = "\"content\":"
-    let pat_text: [u8] = "\"text\":"
-    let pat_tool_res: [u8] = "\"tool_result\""
-
-    let n = data.len()
-    let pos = 0u64
-    while pos < n {
-        let nl = find_byte_simd(data, pos, n, '\n')
-        let line_len = nl - pos
-        if line_len > 24u64 && line_len < 262144u64 {
-            if !have_json_sid {
-                if extract_str_field(data, pos, nl, pat_sid, 80u64) is .Some(sid) {
-                    if sid.len() >= 16u64 {
-                        session_id = move sid
-                        have_json_sid = true
-                        target = pack_target(TargetSpec { proto: "claude", id: session_id.clone(), cwd: session_cwd.clone(), path: path.clone() })
-                    }
-                }
-            }
-            if session_cwd.len() == 0u64 {
-                if extract_str_field(data, pos, nl, pat_cwd, 200u64) is .Some(c) {
-                    if c.len() > 0u64 {
-                        session_cwd = move c
-                        proj = "Claude · ${shorten_home(session_cwd, home)}"
-                        target = pack_target(TargetSpec { proto: "claude", id: session_id.clone(), cwd: session_cwd.clone(), path: path.clone() })
-                    }
-                }
-            }
-            let is_user = bytes_find(data, pos, nl, pat_user).is_some()
-            let is_asst = if is_user { false } else { bytes_find(data, pos, nl, pat_asst).is_some() }
-            if is_user {
-                if bytes_find(data, pos, nl, pat_tool_res).is_none() {
-                    let raw = extract_str_field(data, pos, nl, pat_content, MAX_BODY_LEN + 220u64)
-                    let raw_opt = if raw.is_some() { move raw } else { extract_str_field(data, pos, nl, pat_text, MAX_BODY_LEN + 220u64) }
-                    if raw_opt is .Some(raw_text) {
-                        push_agent_doc(mut out, KIND_CLAUDE, data, pos, nl, pat_ts, fallback_ts, raw_text, proj, target)
-                    }
-                }
-            } else if is_asst {
-                if extract_str_field(data, pos, nl, pat_text, MAX_BODY_LEN + 120u64) is .Some(raw_text) {
-                    push_agent_doc(mut out, KIND_CLAUDE, data, pos, nl, pat_ts, fallback_ts, raw_text, proj, target)
-                }
-            }
-        }
-        if nl >= n { break }
-        pos = nl + 1u64
-    }
-    out
-}
-
-/// Parse a Codex rollout JSONL file (`~/.codex/.../rollout-*.jsonl`).
-@overflow(wrap)
-pub fn parse_codex_jsonl(data: [u8], path: str, home: str, fallback_ts: i64) -> Vec<DocRecord> {
-    let out = Vec.new<DocRecord>()
-    let session_cwd = ""
-    let session_id = strip_jsonl_suffix(path_basename(path))
-    let proj = "Codex"
-    let target = pack_target(TargetSpec { proto: "codex", id: session_id.clone(), cwd: "", path: path.clone() })
-
-    let pat_meta: [u8] = "\"type\":\"session_meta\""
-    let pat_resp: [u8] = "\"type\":\"response_item\""
-    let pat_msg: [u8] = "\"type\":\"message\""
-    let pat_user_role: [u8] = "\"role\":\"user\""
-    let pat_asst_role: [u8] = "\"role\":\"assistant\""
-    let pat_cwd: [u8] = "\"cwd\":"
-    let pat_id: [u8] = "\"id\":"
-    let pat_ts: [u8] = "\"timestamp\":"
-    let pat_text: [u8] = "\"text\":"
-
-    let n = data.len()
-    let pos = 0u64
-    while pos < n {
-        let nl = find_byte_simd(data, pos, n, '\n')
-        let line_len = nl - pos
-        if line_len > 24u64 && line_len < 262144u64 {
-            if session_cwd.len() == 0u64 && bytes_find(data, pos, nl, pat_meta).is_some() {
-                if extract_str_field(data, pos, nl, pat_cwd, 200u64) is .Some(c) {
-                    if c.len() > 0u64 {
-                        session_cwd = move c
-                        proj = "Codex · ${shorten_home(session_cwd, home)}"
-                    }
-                }
-                if extract_str_field(data, pos, nl, pat_id, 80u64) is .Some(id) {
-                    if id.len() > 0u64 { session_id = move id }
-                }
-                target = pack_target(TargetSpec { proto: "codex", id: session_id.clone(), cwd: session_cwd.clone(), path: path.clone() })
-            } else if bytes_find(data, pos, nl, pat_resp).is_some() && bytes_find(data, pos, nl, pat_msg).is_some() {
-                let is_user = bytes_find(data, pos, nl, pat_user_role).is_some()
-                let is_asst = if is_user { false } else { bytes_find(data, pos, nl, pat_asst_role).is_some() }
-                if is_user || is_asst {
-                    if extract_str_field(data, pos, nl, pat_text, MAX_BODY_LEN + 200u64) is .Some(raw_text) {
-                        push_agent_doc(mut out, KIND_CODEX, data, pos, nl, pat_ts, fallback_ts, raw_text, proj, target)
-                    }
-                }
-            }
-        }
-        if nl >= n { break }
-        pos = nl + 1u64
-    }
-    out
-}
-
-/// Parse `~/.codex/history.jsonl` (`{"session_id","text","ts"}`).
-@overflow(wrap)
-pub fn parse_codex_history(data: [u8]) -> Vec<DocRecord> {
-    let out = Vec.new<DocRecord>()
-    let pat_sid: [u8] = "\"session_id\":"
-    let pat_text: [u8] = "\"text\":"
-    let pat_ts: [u8] = "\"ts\":"
-
-    let n = data.len()
-    let pos = 0u64
-    while pos < n {
-        let nl = find_byte_simd(data, pos, n, '\n')
-        let line_len = nl - pos
-        if line_len > 16u64 && line_len < 65536u64 {
-            if extract_str_field(data, pos, nl, pat_text, MAX_BODY_LEN) is .Some(raw) {
-                let cleaned = clean_agent_text(raw)
-                if cleaned.len() >= 4u64 {
-                    let sid = extract_str_field(data, pos, nl, pat_sid, 80u64) ?? ""
-                    let ts = extract_i64_field(data, pos, nl, pat_ts) ?? 0i64
-                    let title = make_title(cleaned)
-                    let target = pack_target(TargetSpec { proto: "codex", id: move sid, cwd: "", path: "" })
-                    out.push(DocRecord {
-                        kind: KIND_CODEX
-                        ts_sec: ts
-                        title: move title
-                        subtitle: "Codex"
-                        target: move target
-                        body: move cleaned
-                    })
-                }
-            }
-        }
-        if nl >= n { break }
-        pos = nl + 1u64
-    }
-    out
-}
-
-/// Extract a workspace path starting at `at` up to the first path terminator.
-priv fn scan_path_token(data: [u8], at: u64, limit: u64) -> str {
-    let i = at
-    while i < limit {
-        let ch = data[i]
-        if ch == '"' || ch == '\'' || ch == ')' || ch == ' ' || ch == '\\'
-            || ch == '\n' || ch == '\r' || ch == ':' || ch == '`' || ch == ',' || ch == ']' || ch == '>' {
-            break
-        }
-        i += 1u64
-    }
-    if i > at {
-        (try std.text.from_utf8_slice(data[at..i])).ok() ?? ""
-    } else {
-        ""
-    }
-}
-
-/// Extract the real workspace/project path from an Antigravity transcript.
-/// Checks structured `Active Workspaces:` / `Command Working Directory:` headers first
-/// (ignoring ephemeral `.t3/scratch/` dirs when a real project exists), then falls back to `${home}/Work/<repo>`.
-priv fn detect_agy_workspace(data: [u8], home: str) -> str {
-    let scan_end = std.num.min<u64>(data.len(), 65536u64)
-    let hdr_pat: [u8] = "Command Working Directory: "
-    if bytes_find(data, 0u64, scan_end, hdr_pat) is .Some(at) {
-        let p = scan_path_token(data, at + hdr_pat.len(), scan_end)
-        if p.starts_with("/") && !p.contains("/.t3/scratch") {
-            return move p
-        }
-    }
-    let work_prefix = "${home}/Work/"
-    let wp: [u8] = work_prefix
-    if bytes_find(data, 0u64, scan_end, wp) is .Some(at) {
-        let start = at + wp.len()
-        let i = start
-        while i < scan_end {
-            let ch = data[i]
-            if ch == '/' || ch == '"' || ch == '\'' || ch == ')' || ch == ' ' || ch == '\\'
-                || ch == '\n' || ch == ':' || ch == '`' || ch == ',' || ch == ']' || ch == '>' {
-                break
-            }
-            i += 1u64
-        }
-        if i > start {
-            if (try std.text.from_utf8_slice(data[at..i])).ok() is .Some(ws) {
-                return move ws
-            }
-        }
-    }
-    ""
-}
-
-/// Parse an Antigravity / T3 Code `transcript.jsonl` (`USER_INPUT` and `PLANNER_RESPONSE` only).
-@overflow(wrap)
-pub fn parse_agy_jsonl(data: [u8], path: str, home: str, fallback_ts: i64) -> Vec<DocRecord> {
-    let out = Vec.new<DocRecord>()
-    let conv_id = extract_brain_id(path)
-    let ws = detect_agy_workspace(data, home)
-    let subtitle = if ws.len() > 0u64 { "Antigravity · ${shorten_home(ws, home)}" } else { "Antigravity" }
-    let target = pack_target(TargetSpec { proto: "agy", id: move conv_id, cwd: move ws, path: path.clone() })
-
-    let pat_user: [u8] = "\"type\":\"USER_INPUT\""
-    let pat_plan: [u8] = "\"type\":\"PLANNER_RESPONSE\""
-    let pat_content: [u8] = "\"content\":"
-    let pat_ts: [u8] = "\"created_at\":"
-
-    let n = data.len()
-    let pos = 0u64
-    while pos < n {
-        let nl = find_byte_simd(data, pos, n, '\n')
-        let line_len = nl - pos
-        if line_len > 24u64 && line_len < 262144u64 {
-            let is_user = bytes_find(data, pos, nl, pat_user).is_some()
-            let is_plan = if is_user { false } else { bytes_find(data, pos, nl, pat_plan).is_some() }
-            if is_user || is_plan {
-                if extract_str_field(data, pos, nl, pat_content, MAX_BODY_LEN + 1200u64) is .Some(raw) {
-                    push_agent_doc(mut out, KIND_AGY, data, pos, nl, pat_ts, fallback_ts, raw, subtitle, target)
-                }
-            }
-        }
-        if nl >= n { break }
-        pos = nl + 1u64
-    }
-    out
-}
-
-priv fn extract_brain_id(path: str) -> str {
-    let pb: [u8] = path
-    if bytes_find(pb, 0u64, pb.len(), "/brain/") is .Some(at) {
-        let start = at + 7u64
-        let slash = find_byte_simd(pb, start, pb.len(), '/')
-        return path[start..slash].clone()
-    }
-    path_basename(path)
-}
-
-@overflow(wrap)
-priv fn hex_val(ch: u8) -> u8 {
-    if ch >= '0' && ch <= '9' { ch - '0' }
-    else if ch >= 'a' && ch <= 'f' { ch - 'a' + 10u8 }
-    else if ch >= 'A' && ch <= 'F' { ch - 'A' + 10u8 }
-    else { 255u8 }
-}
-
-/// Percent-decode a URL-encoded path segment (e.g. `%2Fhome%2Fuser%2FWork` -> `/home/user/Work`).
-@overflow(wrap)
-priv fn url_decode_path(raw: str) -> str {
-    let b: [u8] = raw
-    let n = b.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i = 0u64
-    while i < n {
-        if b[i] == '%' && i + 2u64 < n {
-            let hi = hex_val(b[i + 1u64])
-            let lo = hex_val(b[i + 2u64])
-            if hi < 16u8 && lo < 16u8 {
-                out.push_byte((hi << 4u8) | lo)
-                i += 3u64
-                continue
-            }
-        }
-        out.push_byte(b[i])
-        i += 1u64
-    }
-    finish_utf8_str(move out)
-}
-
-priv fn parent_dir_path(path: str) -> str {
-    let b: [u8] = path
-    let i = b.len()
-    while i > 0u64 {
-        i -= 1u64
-        if b[i] == '/' {
-            return path[0u64..i].clone()
-        }
-    }
-    ""
-}
-
-/// Parse a Grok CLI `chat_history.jsonl` (`~/.grok/sessions/<encoded-cwd>/<uuid>/chat_history.jsonl`).
-@overflow(wrap)
-pub fn parse_grok_jsonl(data: [u8], path: str, home: str, fallback_ts: i64) -> Vec<DocRecord> {
-    let out = Vec.new<DocRecord>()
-    let sess_dir = parent_dir_path(path)
-    let session_id = path_basename(sess_dir)
-    let cwd_enc = path_basename(parent_dir_path(sess_dir))
-    let decoded = url_decode_path(cwd_enc)
-    let cwd = if decoded.starts_with("/") { move decoded } else { "" }
-    let subtitle = if cwd.len() > 0u64 { "Grok · ${shorten_home(cwd, home)}" } else { "Grok" }
-    let target = pack_target(TargetSpec { proto: "grok", id: move session_id, cwd: move cwd, path: path.clone() })
-
-    let pat_user: [u8] = "\"type\":\"user\""
-    let pat_asst: [u8] = "\"type\":\"assistant\""
-    let pat_synth: [u8] = "\"synthetic_reason\""
-    let pat_text: [u8] = "\"text\":"
-    let pat_content: [u8] = "\"content\":"
-    let pat_ts: [u8] = "\"timestamp\":"
-
-    let n = data.len()
-    let pos = 0u64
-    while pos < n {
-        let nl = find_byte_simd(data, pos, n, '\n')
-        let line_len = nl - pos
-        if line_len > 24u64 && line_len < 262144u64 {
-            let is_user = bytes_find(data, pos, nl, pat_user).is_some()
-            let is_asst = if is_user { false } else { bytes_find(data, pos, nl, pat_asst).is_some() }
-            if is_user {
-                if bytes_find(data, pos, nl, pat_synth).is_none() {
-                    let raw = extract_str_field(data, pos, nl, pat_text, MAX_BODY_LEN + 600u64)
-                    let raw_opt = if raw.is_some() { move raw } else { extract_str_field(data, pos, nl, pat_content, MAX_BODY_LEN + 600u64) }
-                    if raw_opt is .Some(raw_text) {
-                        push_agent_doc(mut out, KIND_GROK, data, pos, nl, pat_ts, fallback_ts, raw_text, subtitle, target)
-                    }
-                }
-            } else if is_asst {
-                let raw = extract_str_field(data, pos, nl, pat_content, MAX_BODY_LEN + 200u64)
-                let raw_opt = if raw.is_some() { move raw } else { extract_str_field(data, pos, nl, pat_text, MAX_BODY_LEN + 200u64) }
-                if raw_opt is .Some(raw_text) {
-                    push_agent_doc(mut out, KIND_GROK, data, pos, nl, pat_ts, fallback_ts, raw_text, subtitle, target)
-                }
-            }
-        }
-        if nl >= n { break }
-        pos = nl + 1u64
-    }
-    out
-}
-
-/// Parse a Cursor / Cursor Agent transcript (`~/.cursor/projects/<slug>/agent-transcripts/<uuid>/<uuid>.jsonl`).
-@overflow(wrap)
-pub fn parse_cursor_jsonl(data: [u8], path: str, home: str, fallback_ts: i64) -> Vec<DocRecord> {
-    let out = Vec.new<DocRecord>()
-    let session_id = strip_jsonl_suffix(path_basename(path))
-    let cwd = ""
-    // Detect project workspace from `~/.cursor/projects/<slug>/agent-transcripts/...`
-    let pb: [u8] = path
-    if bytes_find(pb, 0u64, pb.len(), "/.cursor/projects/") is .Some(at) {
-        let s0 = at + 18u64
-        let slash = find_byte_simd(pb, s0, pb.len(), '/')
-        if slash > s0 {
-            let slug = path[s0..slash]
-            if slug != "empty-window" {
-                let home_slug = home.replace("/", "-")
-                let hs = if home_slug.starts_with("-") { home_slug[1u64..home_slug.len()].clone() } else { home_slug.clone() }
-                if slug == hs {
-                    cwd = home.clone()
-                } else if slug.starts_with("${hs}-Work-") {
-                    let repo = slug[hs.len() + 6u64..slug.len()]
-                    cwd = "${home}/Work/${repo}"
-                } else if slug.starts_with("${hs}-") {
-                    let rest = slug[hs.len() + 1u64..slug.len()]
-                    cwd = "${home}/${rest}"
-                }
-            }
-        }
-    }
-    let subtitle = if cwd.len() > 0u64 { "Cursor · ${shorten_home(cwd, home)}" } else { "Cursor" }
-    let target = pack_target(TargetSpec { proto: "cursor", id: move session_id, cwd: move cwd, path: path.clone() })
-
-    let pat_user: [u8] = "\"role\":\"user\""
-    let pat_asst: [u8] = "\"role\":\"assistant\""
-    let pat_text: [u8] = "\"text\":"
-    let pat_ts: [u8] = "\"timestamp\":"
-
-    let n = data.len()
-    let pos = 0u64
-    while pos < n {
-        let nl = find_byte_simd(data, pos, n, '\n')
-        let line_len = nl - pos
-        if line_len > 24u64 && line_len < 262144u64 {
-            let is_user = bytes_find(data, pos, nl, pat_user).is_some()
-            let is_asst = if is_user { false } else { bytes_find(data, pos, nl, pat_asst).is_some() }
-            if is_user || is_asst {
-                if extract_str_field(data, pos, nl, pat_text, MAX_BODY_LEN + 400u64) is .Some(raw_text) {
-                    push_agent_doc(mut out, KIND_CURSOR, data, pos, nl, pat_ts, fallback_ts, raw_text, subtitle, target)
-                }
-            }
-        }
-        if nl >= n { break }
-        pos = nl + 1u64
-    }
-    out
-}
-
-/// Generic JSONL transcript parser for all other Omarchy-installed AI CLIs
-/// (Pi, Oh-My-Pi, OpenCode, Devin, Copilot, Qwen, Kimi, Kilo, Hermes, Muse, Ori, DSH, Mcode, Crush, Amp).
-@overflow(wrap)
-pub fn parse_generic_agent_jsonl(
-    data: [u8],
-    path: str,
-    home: str,
-    fallback_ts: i64,
-    agent_id: str,
-    label: str,
-) -> Vec<DocRecord> {
-    let out = Vec.new<DocRecord>()
-    let session_id = strip_jsonl_suffix(path_basename(path))
-    let session_cwd = ""
-    let subtitle = label.clone()
-    let target = pack_target(TargetSpec { proto: agent_id.clone(), id: session_id.clone(), cwd: "", path: path.clone() })
-
-    let pat_user1: [u8] = "\"role\":\"user\""
-    let pat_user2: [u8] = "\"type\":\"user\""
-    let pat_asst1: [u8] = "\"role\":\"assistant\""
-    let pat_asst2: [u8] = "\"type\":\"assistant\""
-    let pat_cwd: [u8] = "\"cwd\":"
-    let pat_sid: [u8] = "\"sessionId\":"
-    let pat_sid2: [u8] = "\"id\":"
-    let pat_text: [u8] = "\"text\":"
-    let pat_content: [u8] = "\"content\":"
-    let pat_ts: [u8] = "\"timestamp\":"
-    let pat_tool_res: [u8] = "\"tool_result\""
-    let have_sid = false
-
-    let n = data.len()
-    let pos = 0u64
-    while pos < n {
-        let nl = find_byte_simd(data, pos, n, '\n')
-        let line_len = nl - pos
-        if line_len > 20u64 && line_len < 262144u64 {
-            if session_cwd.len() == 0u64 {
-                if extract_str_field(data, pos, nl, pat_cwd, 200u64) is .Some(c) {
-                    if c.starts_with("/") {
-                        session_cwd = move c
-                        subtitle = "${label} · ${shorten_home(session_cwd, home)}"
-                        target = pack_target(TargetSpec { proto: agent_id.clone(), id: session_id.clone(), cwd: session_cwd.clone(), path: path.clone() })
-                    }
-                }
-            }
-            if !have_sid {
-                let sopt = extract_str_field(data, pos, nl, pat_sid, 80u64)
-                let sopt2 = if sopt.is_some() { move sopt } else { extract_str_field(data, pos, nl, pat_sid2, 80u64) }
-                if sopt2 is .Some(sid) {
-                    if sid.len() >= 12u64 {
-                        session_id = move sid
-                        have_sid = true
-                        target = pack_target(TargetSpec { proto: agent_id.clone(), id: session_id.clone(), cwd: session_cwd.clone(), path: path.clone() })
-                    }
-                }
-            }
-            let is_msg = bytes_find(data, pos, nl, pat_user1).is_some()
-                || bytes_find(data, pos, nl, pat_user2).is_some()
-                || bytes_find(data, pos, nl, pat_asst1).is_some()
-                || bytes_find(data, pos, nl, pat_asst2).is_some()
-            if is_msg && bytes_find(data, pos, nl, pat_tool_res).is_none() {
-                let raw = extract_str_field(data, pos, nl, pat_text, MAX_BODY_LEN + 250u64)
-                let raw_opt = if raw.is_some() { move raw } else { extract_str_field(data, pos, nl, pat_content, MAX_BODY_LEN + 250u64) }
-                if raw_opt is .Some(raw_text) {
-                    push_agent_doc(mut out, KIND_OTHER_AGENT, data, pos, nl, pat_ts, fallback_ts, raw_text, subtitle, target)
-                }
-            }
-        }
-        if nl >= n { break }
-        pos = nl + 1u64
-    }
-    out
-}
-
-/// Push one UTF-8 encoded Unicode scalar `cp` into the streaming FNV-1a hasher.
-@overflow(wrap)
-priv fn hash_codepoint_utf8(mut hash: u64, mut raw_len: u64, cp: u32) {
-    if cp < 0x80u32 {
-        hash = fnv1a_64_step(hash, cp.to_u8())
-        raw_len += 1u64
-    } else if cp < 0x800u32 {
-        hash = fnv1a_64_step(hash, (0xC0u32 | (cp >> 6u32)).to_u8())
-        hash = fnv1a_64_step(hash, (0x80u32 | (cp & 0x3Fu32)).to_u8())
-        raw_len += 2u64
-    } else if cp < 0x10000u32 {
-        hash = fnv1a_64_step(hash, (0xE0u32 | (cp >> 12u32)).to_u8())
-        hash = fnv1a_64_step(hash, (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        hash = fnv1a_64_step(hash, (0x80u32 | (cp & 0x3Fu32)).to_u8())
-        raw_len += 3u64
-    } else {
-        hash = fnv1a_64_step(hash, (0xF0u32 | (cp >> 18u32)).to_u8())
-        hash = fnv1a_64_step(hash, (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-        hash = fnv1a_64_step(hash, (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        hash = fnv1a_64_step(hash, (0x80u32 | (cp & 0x3Fu32)).to_u8())
-        raw_len += 4u64
-    }
-}
-
-/// Stream-decode a JSON string for clipboard history: hashes the ENTIRE exact UTF-8 payload
-/// (FNV-1a 64-bit, zero truncation) while capturing up to `max_preview` bytes for display/index.
-@overflow(wrap)
-priv fn decode_and_hash_json_str(data: [u8], pos: u64, end: u64, max_preview: u64) -> (str, str, u64, u64) {
-    let preview = std.bytes.Bytes.with_capacity(max_preview + 4u64)
-    let hash = 14695981039346656037u64
-    let raw_len = 0u64
+priv fn decode_exact(data: [u8], pos: u64, end: u64) -> (Vec<u8>, u64) {
+    let out = std.bytes.Bytes.new()
     let i = pos
     while i < end {
-        let run_start = i
-        while i < end {
-            let ch = data[i]
-            if ch == '"' || ch == '\\' { break }
-            i += 1u64
-        }
-        if i > run_start {
-            let chunk = data[run_start..i]
-            hash = fnv1a_64_bytes(hash, chunk)
-            raw_len += chunk.len()
-            if preview.len() < max_preview {
-                let take = std.num.min<u64>(chunk.len(), max_preview - preview.len())
-                if take < chunk.len() {
-                    while take > 0u64 && (chunk[take] & 0xC0u8) == 0x80u8 {
-                        take -= 1u64
+        let run_end = std.bytes.find_byte2(data, i, end, '"', '\\')
+        out.push_bytes(data[i..run_end])
+        i = run_end + 1
+        if run_end >= end || data[run_end] == '"' || i >= end { break }
+        let esc = data[i]
+        i += 1
+        match esc {
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'b' => out.push_byte(0x08)
+            'f' => out.push_byte(0x0C)
+            '"' | '\\' | '/' => out.push_byte(esc)
+            'u' => {
+                if i + 4 > end { break }
+                let cp = parse_hex4(data, i)
+                i += 4
+                if cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= end && data[i] == '\\' && data[i + 1] == 'u' {
+                    let lo = parse_hex4(data, i + 2)
+                    if lo >= 0xDC00 && lo <= 0xDFFF {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                        i += 6
                     }
                 }
-                if take > 0u64 {
-                    preview.push_bytes(data[run_start..run_start + take])
-                }
+                push_codepoint(mut out, cp)
             }
-            if i >= end { break }
-        }
-        let c = data[i]
-        if c == '"' {
-            // Trim trailing incomplete UTF-8 sequence from preview boundary if truncated.
-            let prev_str = (try std.bytes.Bytes.into_str(move preview)).ok() ?? ""
-            return (move prev_str, u64_to_hex16(hash), raw_len, i + 1u64)
-        }
-        if c == '\\' {
-            if i + 1u64 >= end { i += 1u64; continue }
-            let esc = data[i + 1u64]
-            i += 2u64
-            let b_out: Option<u8> = match esc {
-                'n' => .Some('\n')
-                'r' => .Some('\r')
-                't' => .Some('\t')
-                'b' => .Some(0x08u8)
-                'f' => .Some(0x0Cu8)
-                '"' => .Some('"')
-                '\\' => .Some('\\')
-                '/' => .Some('/')
-                _ => .None
-            }
-            if b_out is .Some(b) {
-                hash = fnv1a_64_step(hash, b)
-                raw_len += 1u64
-                if preview.len() < max_preview { preview.push_byte(b) }
-            } else if esc == 'u' && i + 4u64 <= end {
-                let code = parse_hex4(data, i)
-                i += 4u64
-                let cp = code
-                if code >= 0xD800u32 && code <= 0xDBFFu32 && i + 6u64 <= end && data[i] == '\\' && data[i + 1u64] == 'u' {
-                    let lo = parse_hex4(data, i + 2u64)
-                    if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
-                        cp = 0x10000u32 + ((code - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
-                        i += 6u64
-                    }
-                }
-                hash_codepoint_utf8(mut hash, mut raw_len, cp)
-                if preview.len() + 4u64 <= max_preview {
-                    if cp < 0x80u32 { preview.push_byte(cp.to_u8()) }
-                    else if cp < 0x800u32 {
-                        preview.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-                        preview.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-                    } else if cp < 0x10000u32 {
-                        preview.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-                        preview.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-                        preview.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-                    } else {
-                        preview.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
-                        preview.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-                        preview.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-                        preview.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-                    }
-                }
-            }
+            _ => ()
         }
     }
-    let prev_str = (try std.bytes.Bytes.into_str(move preview)).ok() ?? ""
-    (move prev_str, u64_to_hex16(hash), raw_len, end)
+    (std.bytes.Bytes.into_vec(move out), i)
 }
 
-/// Encode one Unicode scalar `cp` as UTF-8 bytes into `out`.
 @overflow(wrap)
-priv fn push_codepoint_utf8(mut out: std.bytes.Bytes, cp: u32) {
-    if cp < 0x80u32 {
-        out.push_byte(cp.to_u8())
-    } else if cp < 0x800u32 {
-        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp < 0x10000u32 {
-        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+priv fn push_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 { out.push_byte(cp.to_u8()); return }
+    if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
     } else {
-        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        if cp < 0x10000 {
+            out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        } else {
+            out.push_byte((0xF0 | (cp >> 18)).to_u8())
+            out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        }
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
     }
+    out.push_byte((0x80 | (cp & 0x3F)).to_u8())
 }
 
-/// Decode an entire JSON string starting right after the opening `"` into exact UTF-8 bytes.
-@overflow(wrap)
-priv fn decode_raw_json_str(data: [u8], pos: u64, end: u64) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256u64)
-    let i = pos
-    while i < end {
-        let run_start = i
-        while i < end {
-            let ch = data[i]
-            if ch == '"' || ch == '\\' { break }
-            i += 1u64
-        }
-        if i > run_start {
-            out.push_bytes(data[run_start..i])
-            if i >= end { break }
-        }
-        let c = data[i]
-        if c == '"' { break }
-        if c == '\\' {
-            if i + 1u64 >= end { break }
-            let esc = data[i + 1u64]
-            i += 2u64
-            let b_out: Option<u8> = match esc {
-                'n' => .Some('\n')
-                'r' => .Some('\r')
-                't' => .Some('\t')
-                'b' => .Some(0x08u8)
-                'f' => .Some(0x0Cu8)
-                '"' => .Some('"')
-                '\\' => .Some('\\')
-                '/' => .Some('/')
-                _ => .None
-            }
-            if b_out is .Some(b) {
-                out.push_byte(b)
-            } else if esc == 'u' && i + 4u64 <= end {
-                let code = parse_hex4(data, i)
-                i += 4u64
-                let cp = code
-                if code >= 0xD800u32 && code <= 0xDBFFu32 && i + 6u64 <= end && data[i] == '\\' && data[i + 1u64] == 'u' {
-                    let lo = parse_hex4(data, i + 2u64)
-                    if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
-                        cp = 0x10000u32 + ((code - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
-                        i += 6u64
-                    }
-                }
-                push_codepoint_utf8(mut out, cp)
-            }
+/// Exact bytes of every text entry in `clipboard-history.json`, newest first.
+priv fn clipboard_texts(data: [u8], max: u64) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    let key = r#""text":"#
+    let n = data.len()
+    let pos = 0u64
+    while pos < n && out.len() < max {
+        let at = std.bytes.find(data, pos, n, key)
+        if at >= n { break }
+        pos = skip_blanks(data, at + key.len(), n) + 1
+        if pos <= n && data[pos - 1] == '"' {
+            let (text, next) = decode_exact(data, pos, n)
+            out.push(move text)
+            pos = next
         }
     }
-    std.bytes.Bytes.into_vec(move out)
+    out
 }
 
-/// Find the exact untruncated UTF-8 bytes of the clipboard history item matching `want_hash`
-/// (16-char lowercase FNV-1a 64-bit hex) in sub-millisecond time.
-@overflow(wrap)
+/// Exact bytes of the clipboard entry whose full text hashes to `want_hash`.
 pub fn find_clipboard_by_hash(data: [u8], want_hash: str) -> Option<Vec<u8>> {
-    if want_hash.len() != 16u64 { return .None }
-    let pat_text: [u8] = "\"text\":"
-    let n = data.len()
-    let pos = 0u64
-    let idx = 0u64
-    while pos < n && idx < 2000u64 {
-        let .Some(at) = bytes_find(data, pos, n, pat_text) else { break }
-        let i = at + pat_text.len()
-        while i < n && (data[i] == ' ' || data[i] == '\t') { i += 1u64 }
-        if i >= n || data[i] != '"' {
-            pos = i + 1u64
-            continue
-        }
-        let str_start = i + 1u64
-        let (_, content_hash, _, next_pos) = decode_and_hash_json_str(data, str_start, n, 0u64)
-        if content_hash == want_hash {
-            return .Some(decode_raw_json_str(data, str_start, n))
-        }
-        pos = next_pos
-        idx += 1u64
+    for text in move clipboard_texts(data, 2000) {
+        if fnv1a_hex(text) == want_hash { return .Some(move text) }
     }
     .None
 }
 
-/// Parse `~/.local/state/omarchy/clipboard-history.json` (array of `{"type":"text","text":"..."}`).
-/// Computes exact full-text FNV-1a 64-bit hash so copying restores 100% of untruncated content
-/// even past `MAX_BODY_LEN` or after new clipboard entries shift array indices.
-@overflow(wrap)
+/// Index clipboard history. Targets carry the hash of the full text, so copying restores all of it
+/// even past `MAX_BODY_LEN` or after newer entries shift positions.
 pub fn parse_clipboard_json(data: [u8], fallback_ts: i64) -> Vec<DocRecord> {
     let out = Vec.new<DocRecord>()
-    let pat_text: [u8] = "\"text\":"
-    let n = data.len()
-    let pos = 0u64
-    let idx = 0u64
-    while pos < n && idx < 500u64 {
-        let .Some(at) = bytes_find(data, pos, n, pat_text) else { break }
-        let i = at + pat_text.len()
-        while i < n && (data[i] == ' ' || data[i] == '\t') { i += 1u64 }
-        if i >= n || data[i] != '"' {
-            pos = i + 1u64
-            continue
-        }
-        let (raw_preview, content_hash, raw_len, next_pos) = decode_and_hash_json_str(data, i + 1u64, n, MAX_BODY_LEN)
-        pos = next_pos
-        let cleaned = raw_preview.trim()
-        if cleaned.len() >= 2u64 {
-            let title = make_title(cleaned)
-            let target = pack_target(TargetSpec { proto: "clip", id: move content_hash, cwd: "", path: "${raw_len}" })
-            let ts = fallback_ts - (idx * 60u64).to_i64()
-            out.push(DocRecord {
-                kind: KIND_CLIP
-                ts_sec: ts
-                title: move title
-                subtitle: "Clipboard"
-                target: move target
-                body: move cleaned
-            })
-        }
-        idx += 1u64
+    let texts = clipboard_texts(data, 500)
+    for idx in 0..texts.len() {
+        let text = texts[idx].view_of()
+        let cut = std.num.min(text.len(), MAX_BODY_LEN)
+        while cut < text.len() && cut > 0 && (text[cut] & 0xC0) == 0x80 { cut -= 1 }
+        let body = ((try std.text.from_utf8_slice(text[0..cut])).ok() ?? "").trim()
+        if body.len() < 2 { continue }
+        out.push(DocRecord {
+            kind: KIND_CLIP
+            ts_sec: fallback_ts - (idx * 60).to_i64()
+            title: make_title(body)
+            subtitle: "Clipboard"
+            target: pack_target(TargetSpec { proto: "clip", id: fnv1a_hex(text), cwd: "", path: "${text.len()}" })
+            body: move body
+        })
     }
     out
 }

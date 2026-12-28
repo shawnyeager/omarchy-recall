@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "shawn.recall",
   "name": "Recall",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "shawn",
   "description": "Sub-millisecond search across all Omarchy AI agents (live & history), local files, and clipboard powered by Blood.",
   "kinds": ["overlay"],

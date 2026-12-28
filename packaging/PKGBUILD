@@ -1,12 +1,12 @@
 # Maintainer: Shawn Yeager <shawn@shawnyeager.com>
 pkgname=omarchy-recall-bin
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Sub-millisecond local search across Omarchy AI agents, files, and clipboard powered by Blood'
 arch=('x86_64')
 url='https://github.com/shawnyeager/omarchy-recall'
 license=('MIT')
-depends=('sqlite' 'python' 'jq' 'wl-clipboard')
+depends=('sqlite' 'python' 'wl-clipboard')
 optdepends=(
   'herdr: live CLI agent pane focus and terminal previews'
   'folio: open folders in Omarchy file manager'

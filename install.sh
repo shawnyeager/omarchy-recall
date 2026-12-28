@@ -3,7 +3,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/shawnyeager/omarchy-recall/main/install.sh | bash
-#   ./install.sh --version v0.1.0
+#   ./install.sh --version v0.2.0
 #   ./install.sh --from-local [--no-binding]
 
 set -euo pipefail
@@ -21,7 +21,7 @@ ADD_BINDING=1
 while (($#)); do
   case "$1" in
     --version)
-      VERSION="${2:?--version requires a tag like v0.1.0}"
+      VERSION="${2:?--version requires a tag like v0.2.0}"
       shift 2
       ;;
     --from-local)
@@ -58,9 +58,8 @@ die()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 ARCH=$(uname -m)
 [[ $ARCH == "x86_64" ]] || die "Prebuilt binaries currently target x86_64 (detected: $ARCH). Use --from-local to build from source."
 
-for dep in jq python3 wl-copy; do
-  command -v "$dep" >/dev/null 2>&1 || warn "Optional runtime dependency '$dep' not found on PATH."
-done
+command -v python3 >/dev/null 2>&1 || die "python3 is required."
+command -v wl-copy >/dev/null 2>&1 || warn "wl-copy not found on PATH; copying will not work."
 
 mkdir -p "$BIN_DIR"
 TMPDIR_WORK=$(mktemp -d)
@@ -79,25 +78,7 @@ install_plugin_tree() {
   mkdir -p "$PLUGIN_DIR/$slot"
   cp -a "$src_plugin/qml/." "$PLUGIN_DIR/$slot/"
 
-  local ver="${slot#rel-}"
-  ver="${ver#v}"
-  [[ $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ver="0.1.0"
-
-  cat > "$PLUGIN_DIR/manifest.json" <<JSON
-{
-  "schemaVersion": 1,
-  "id": "${PLUGIN_ID}",
-  "name": "Recall",
-  "version": "${ver}",
-  "author": "shawn",
-  "description": "Sub-millisecond search across all Omarchy AI agents (live & history), local files, and clipboard powered by Blood.",
-  "kinds": ["overlay"],
-  "keepLoaded": true,
-  "entryPoints": {
-    "overlay": "${slot}/RecallOverlay.qml"
-  }
-}
-JSON
+  sed "s|qml/RecallOverlay.qml|${slot}/RecallOverlay.qml|" "$src_plugin/manifest.json" > "$PLUGIN_DIR/manifest.json"
 
   # Prune previous QML slots cleanly once manifest points at the new slot.
   for old in "$PLUGIN_DIR"/*; do
@@ -135,9 +116,9 @@ else
 
   if [[ $VERSION == "latest" ]]; then
     say "Resolving latest release from github.com/${REPO}..."
-    VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-      | jq -r '.tag_name // empty')
-    [[ -n $VERSION ]] || die "Could not resolve latest release tag for ${REPO}."
+    LATEST_URL=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")
+    VERSION="${LATEST_URL##*/}"
+    [[ $VERSION == v* ]] || die "Could not resolve latest release tag for ${REPO}."
   fi
 
   TARBALL="omarchy-recall-${VERSION}-linux-${ARCH}.tar.gz"
@@ -173,11 +154,19 @@ if command -v omarchy >/dev/null 2>&1; then
   fi
   if ! omarchy plugin enable "$PLUGIN_ID" >/dev/null 2>&1; then
     # Offline / TTY fallback when omarchy-shell IPC isn't running yet
-    if [[ -f $SHELL_JSON ]] && command -v jq >/dev/null 2>&1; then
-      if ! jq -e --arg id "$PLUGIN_ID" 'any(.plugins[]?; .id == $id)' "$SHELL_JSON" >/dev/null 2>&1; then
-        tmp_sj=$(mktemp)
-        jq --arg id "$PLUGIN_ID" '.plugins = ((.plugins // []) + [{"id": $id}])' "$SHELL_JSON" > "$tmp_sj" && mv "$tmp_sj" "$SHELL_JSON"
-      fi
+    if [[ -f $SHELL_JSON ]]; then
+      python3 - "$SHELL_JSON" "$PLUGIN_ID" <<'PY'
+import json, os, sys
+path, plugin = os.path.realpath(sys.argv[1]), sys.argv[2]
+with open(path) as f:
+    shell = json.load(f)
+plugins = shell.setdefault("plugins", [])
+if not any(p.get("id") == plugin for p in plugins):
+    plugins.append({"id": plugin})
+    with open(path + ".recall", "w") as f:
+        json.dump(shell, f, indent=2)
+    os.replace(path + ".recall", path)
+PY
     fi
   fi
 fi

@@ -2,8 +2,6 @@
 .impeccable/
 target/
 dist/
-demo-out/
-video-project/footage/*.mkv
 __pycache__/
 *.pyc
 *.exe

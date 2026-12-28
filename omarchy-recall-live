@@ -1,1016 +1,491 @@
 #!/usr/bin/env -S python3 -S
-"""Zero-config Omarchy live-agent & installed-agent discovery for Omarchy Recall.
+"""Live-agent and installed-agent discovery for Omarchy Recall.
 
-Hooks directly into Omarchy's native agent ecosystem with zero manual configuration:
-  1. Herdr (`herdr agent list`)                 -> all Omarchy-integrated CLI harnesses
-  2. T3 Code (`~/.t3/userdata/statev2.sqlite`)  -> running runs, pending requests, live sessions + latest msg
-  3. herdr-core (`hc ls --json`)                -> local & SSH-remote agent terminals
-  4. Hyprland (`hyprctl clients -j`)            -> standalone `org.omarchy.agent*` & Omarchy agent desktop apps
-  5. Omarchy agent catalog + `omarchy-recall agents --json` -> dynamic scopes & SVG assets for installed agents
+Sources, probed concurrently: Herdr panes, T3 Code threads, herdr-core terminals, Hyprland windows,
+plus Omarchy's agent catalog and `omarchy-recall agents --json` for the installed-agent scopes.
 
-Modes:
-  omarchy-recall-live                      Print full JSON snapshot (`counts`, `items`, `agents`)
-  omarchy-recall-live --read-pane <pane>   Print clean plain-text tail of a live Herdr pane
-  omarchy-recall-live --read-hc <address>  Print clean plain-text tail of a live hc terminal
+  omarchy-recall-live                      JSON snapshot: `counts`, `items`, `agents`
+  omarchy-recall-live --read-pane <pane>   Plain-text tail of a Herdr pane
+  omarchy-recall-live --read-hc <address>  Plain-text tail of a herdr-core terminal
+
+RECALL_LIVE_FIXTURE=<file> prints that file instead of probing.
 """
-
-from __future__ import annotations
 
 import datetime
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import time
-from typing import Any
+from glob import glob
 
 HOME = os.path.expanduser("~")
 OMARCHY_PATH = os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")
-ASSETS_DIR = os.path.join(OMARCHY_PATH, "shell", "plugins", "agents", "assets")
-T3_DB = os.path.join(HOME, ".t3", "userdata", "statev2.sqlite")
-RECALL_BIN = os.path.join(HOME, ".local", "bin", "omarchy-recall")
+ASSETS = f"{OMARCHY_PATH}/shell/plugins/agents/assets"
 
-_PATH_DIRS = [d for d in os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(":") if d]
+STATUS_LABELS = {"waiting": "Needs input", "running": "Running", "done": "Done", "live": "Live"}
+STATUS_RANK = list(STATUS_LABELS)
+STATUS_WORDS = {
+    "blocked": "waiting", "waiting": "waiting", "needs_input": "waiting", "attention": "waiting",
+    "working": "running", "running": "running", "streaming": "running", "busy": "running",
+    "done": "done",
+}
+AGENT_IDS = {
+    "claudeagent": "claude", "claude-code": "claude", "claudecode": "claude", "openai-codex": "codex",
+    "antigravity": "agy", "antigravity-cli": "agy", "gemini": "agy", "grok-cli": "grok",
+    "grok-bot": "grokbot", "cursor-agent": "cursor", "cursor-cli": "cursor", "oh-my-pi": "omp",
+}
+ALIASES = {
+    "agy": ["agy", "t3", "antigravity"], "cursor": ["cursor", "cursor-agent"],
+    "dsh": ["dsh", "deepseek"], "mcode": ["mcode", "minimax"],
+}
+ICONS = {"dsh": "deepseek", "mcode": "minimax", "ori": "openrouter"}
+# Agents Omarchy ships no .desktop launcher for: id -> (name, binary).
+EXTRA_AGENTS = {
+    "grokbot": ("Grok Bot", "grok-bot"), "hermes": ("Hermes", "hermes"),
+    "vibe": ("Vibe", "vibe"), "openclaw": ("OpenClaw", "openclaw"),
+}
+DESKTOP_CLASSES = {
+    "grok-bot": ("grokbot", "Grok Bot"), "cursor": ("cursor", "Cursor"),
+    "com.anthropic.claude": ("claude", "Claude"), "chatgpt": ("codex", "ChatGPT / Codex"),
+    "codex": ("codex", "Codex"), "ai.opencode.desktop": ("opencode", "OpenCode"),
+    "antigravity": ("agy", "Antigravity"), "openclaw": ("openclaw", "OpenClaw"),
+    "hermes-desktop": ("hermes", "Hermes"),
+}
+SHELLS = {"bash", "zsh", "fish", "sh", "dash"}
+PLAIN_SHELLS = SHELLS | {"nu", "nushell", "tcsh", "ksh"}
+WRAPPERS = {"env", "timeout", "nice", "nohup", "stdbuf"}
+RUNTIMES = {"node", "bun", "deno", "python", "python3"}
 
 
-def find_in_path(name: str) -> str:
-    if not name:
-        return ""
-    for d in _PATH_DIRS:
-        cand = os.path.join(d, name)
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
+def which(name):
+    for folder in os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(":"):
+        path = f"{folder}/{name}"
+        if folder and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
     return ""
 
 
-HERDR_BIN = find_in_path("herdr") or "/usr/bin/herdr"
-HC_BIN = find_in_path("hc") or os.path.join(HOME, ".local", "bin", "herdr-core")
-HYPRCTL_BIN = find_in_path("hyprctl") or "/usr/bin/hyprctl"
-
-_PANE_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:_-")
-_HC_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-")
-PLAIN_SHELLS = frozenset({"bash", "zsh", "fish", "sh", "dash", "nu", "nushell", "tcsh", "ksh"})
-WRAPPER_BINS = frozenset({"env", "bash", "sh", "zsh", "fish", "dash", "timeout", "nice", "nohup", "stdbuf"})
-RUNTIME_BINS = frozenset({"node", "bun", "deno", "python", "python3"})
-
-STATUS_RANK = {"waiting": 0, "running": 1, "done": 2, "live": 3}
-STATUS_LABEL = {
-    "waiting": "Needs input",
-    "running": "Running",
-    "done": "Done",
-    "live": "Live",
-}
-
-ASSET_OVERRIDES: dict[str, str] = {
-    "dsh": "deepseek",
-    "mcode": "minimax",
-    "ori": "openrouter",
-    "pi": "local",
-    "omp": "local",
-    "kilo": "local",
-    "crush": "local",
-    "amp": "local",
-    "openclaw": "local",
-    "freebuff": "local",
-}
-
-ALIAS_OVERRIDES: dict[str, list[str]] = {
-    "agy": ["agy", "t3", "antigravity"],
-    "cursor": ["cursor", "cursor-agent"],
-    "dsh": ["dsh", "deepseek"],
-    "mcode": ["mcode", "minimax"],
-}
-
-DESKTOP_AGENT_CLASSES: dict[str, tuple[str, str]] = {
-    "grok-bot":             ("grokbot",  "Grok Bot"),
-    "cursor":               ("cursor",   "Cursor"),
-    "com.anthropic.claude": ("claude",   "Claude"),
-    "chatgpt":              ("codex",    "ChatGPT / Codex"),
-    "codex":                ("codex",    "Codex"),
-    "ai.opencode.desktop":  ("opencode", "OpenCode"),
-    "antigravity":          ("agy",      "Antigravity"),
-    "openclaw":             ("openclaw", "OpenClaw"),
-    "hermes-desktop":       ("hermes",   "Hermes"),
-}
+HERDR = which("herdr") or "/usr/bin/herdr"
+HC = which("hc") or f"{HOME}/.local/bin/herdr-core"
 
 
-def is_safe_chars(s: str, allowed: frozenset[str]) -> bool:
-    return bool(s) and all(ch in allowed for ch in s)
+def agent_id(raw):
+    name = str(raw or "").strip().lower()
+    return AGENT_IDS.get(name, name) or "agent"
 
 
-def norm_agent(raw: str) -> str:
-    s = (raw or "").strip().lower()
-    if s in ("claude", "claudeagent", "claude-code", "claudecode"):
-        return "claude"
-    if s in ("codex", "openai-codex"):
-        return "codex"
-    if s in ("agy", "antigravity", "antigravity-cli", "gemini"):
-        return "agy"
-    if s in ("grok", "grok-cli"):
-        return "grok"
-    if s in ("grok-bot", "grokbot"):
-        return "grokbot"
-    if s in ("cursor", "cursor-agent", "cursor-cli"):
-        return "cursor"
-    if s in ("oh-my-pi", "omp"):
-        return "omp"
-    return s or "agent"
+def short_path(path):
+    return "~" + path[len(HOME):] if path == HOME or path.startswith(HOME + "/") else path
 
 
-def load_omarchy_catalog() -> tuple[dict[str, dict[str, Any]], dict[str, tuple[str, str]], dict[str, str]]:
-    """Read Omarchy's shipped `omarchy-agent-*.desktop` definitions dynamically."""
-    catalog: dict[str, dict[str, Any]] = {
-        "grokbot": {"name": "Grok Bot", "asset": "grokbot", "bin": "grok-bot", "aliases": ["grokbot"]},
-        "hermes":  {"name": "Hermes",   "asset": "hermes",  "bin": "hermes",   "aliases": ["hermes"]},
-        "vibe":    {"name": "Vibe",     "asset": "vibe",    "bin": "vibe",     "aliases": ["vibe"]},
-        "openclaw":{"name": "OpenClaw", "asset": "local",   "bin": "openclaw", "aliases": ["openclaw"]},
-    }
-    wm_classes: dict[str, tuple[str, str]] = dict(DESKTOP_AGENT_CLASSES)
-
-    apps_dir = os.path.join(OMARCHY_PATH, "default", "applications")
-    if os.path.isdir(apps_dir):
-        try:
-            names = sorted(n for n in os.listdir(apps_dir) if n.startswith("omarchy-agent-") and n.endswith(".desktop"))
-        except OSError:
-            names = []
-        for fname in names:
-            raw_id = fname[len("omarchy-agent-"):-len(".desktop")]
-            aid = norm_agent(raw_id)
-            name = raw_id.capitalize()
-            wm_class = ""
-            try:
-                with open(os.path.join(apps_dir, fname), "r", encoding="utf-8", errors="ignore") as f:
-                    for ln in f:
-                        if ln.startswith("Name="):
-                            name = ln[5:].strip()
-                        elif ln.startswith("StartupWMClass="):
-                            wm_class = ln[15:].strip().lower()
-            except OSError:
-                pass
-            if aid == "grok" and name == "Grok Build":
-                name = "Grok"
-            catalog[aid] = {
-                "name": name,
-                "asset": ASSET_OVERRIDES.get(aid, aid),
-                "bin": raw_id,
-                "aliases": ALIAS_OVERRIDES.get(aid, [aid]),
-            }
-            if wm_class:
-                wm_classes[wm_class] = (aid, name)
-
-    bin_to_agent: dict[str, str] = {}
-    for aid, meta in catalog.items():
-        b = str(meta.get("bin") or "").lower()
-        if b:
-            bin_to_agent[b] = aid
-        bin_to_agent[aid] = aid
-    bin_to_agent.setdefault("cursor-agent", "cursor")
-    bin_to_agent.setdefault("antigravity", "agy")
-    return catalog, wm_classes, bin_to_agent
+def dicts(value):
+    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
 
 
-def agent_display_name(agent: str, catalog: dict[str, dict[str, Any]]) -> str:
-    meta = catalog.get(agent)
-    if meta:
-        return str(meta["name"])
-    return agent.capitalize() if agent else "Agent"
-
-
-def resolve_agent_svgs(agent: str, catalog: dict[str, dict[str, Any]]) -> tuple[str, str]:
-    meta = catalog.get(agent)
-    stem = str(meta["asset"]) if meta else agent
-    dark = os.path.join(ASSETS_DIR, f"{stem}.svg")
-    light = os.path.join(ASSETS_DIR, f"{stem}-light.svg")
-    if not os.path.isfile(dark):
-        dark = os.path.join(ASSETS_DIR, "local.svg")
-        light = os.path.join(ASSETS_DIR, "local-light.svg")
-    dark_out = dark if os.path.isfile(dark) else ""
-    light_out = light if os.path.isfile(light) else dark_out
-    return dark_out, light_out
-
-
-def short_path(path: str) -> str:
-    if not path:
-        return ""
-    if path == HOME:
-        return "~"
-    if path.startswith(HOME + "/"):
-        return "~" + path[len(HOME):]
-    return path
-
-
-def parse_iso_ts(raw: str | None) -> int:
-    if not raw:
-        return 0
-    try:
-        dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        return int(dt.timestamp())
-    except Exception:
-        return 0
-
-
-def spawn_json_cmd(cmd: list[str]) -> subprocess.Popen[bytes] | None:
-    if not cmd or not os.path.exists(cmd[0]):
-        return None
+def start(*cmd):
     try:
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    except Exception:
+    except OSError:
         return None
 
 
-def finish_json_cmd(proc: subprocess.Popen[bytes] | None, timeout: float = 1.0) -> Any:
-    if proc is None:
-        return None
+def finish(proc, timeout=1.0):
+    """Output of a started command, or empty if it failed or timed out."""
+    if not proc:
+        return b""
     try:
         out, _ = proc.communicate(timeout=timeout)
-        if proc.returncode != 0 or not out:
-            return None
-        return json.loads(out)
+        return out if proc.returncode == 0 else b""
     except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-            proc.wait(timeout=0.1)
-        except Exception:
-            pass
-        return None
-    except Exception:
+        proc.kill()
+        return b""
+
+
+def finish_json(proc, timeout=1.0):
+    try:
+        return json.loads(finish(proc, timeout))
+    except ValueError:
         return None
 
 
-def clean_t3_preview(raw: str) -> str:
-    s = (raw or "").strip()
-    if not s:
-        return ""
-    for tag, close_tag in (("<user_request>", "</user_request>"), ("<USER_REQUEST>", "</USER_REQUEST>")):
-        idx = s.find(tag)
-        if idx >= 0:
-            after = idx + len(tag)
-            end = s.find(close_tag, after)
-            s = s[after:end if end >= 0 else len(s)].strip()
-            break
-    for cut in ("<runtime_info>", "<ADDITIONAL_METADATA>"):
-        idx = s.find(cut)
-        if idx >= 0:
-            s = s[:idx].strip()
-    if s.startswith(("<t3_code_instructions>", "<CONTEXT_SUMMARY>", "<system-reminder>")):
-        return ""
-    lines: list[str] = []
-    for ln in s.splitlines():
-        t = ln.strip()
-        if not t:
-            if lines and lines[-1] != "":
-                lines.append("")
+class Catalog:
+    """Omarchy's shipped `omarchy-agent-*.desktop` launchers, plus the agents it has none for."""
+
+    def __init__(self):
+        self.agents = dict(EXTRA_AGENTS)
+        self.classes = dict(DESKTOP_CLASSES)
+        for path in sorted(glob(f"{OMARCHY_PATH}/default/applications/omarchy-agent-*.desktop")):
+            binary = launcher_agent(path)
+            agent = agent_id(binary)
+            try:
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    entry = dict(line.strip().split("=", 1) for line in f if "=" in line)
+            except OSError:
+                entry = {}
+            name = entry.get("Name", binary.capitalize())
+            name = "Grok" if name == "Grok Build" else name
+            self.agents[agent] = (name, binary)
+            if entry.get("StartupWMClass"):
+                self.classes[entry["StartupWMClass"].lower()] = (agent, name)
+        self.binaries = {"cursor-agent": "cursor", "antigravity": "agy"}
+        for agent, (_, binary) in self.agents.items():
+            self.binaries |= {binary.lower(): agent, agent: agent}
+
+    def name(self, agent):
+        return self.agents[agent][0] if agent in self.agents else agent.capitalize()
+
+    def summary(self, items, indexed):
+        """Agents with indexed sessions, live items or an install, most used first."""
+        usage = {}
+        for entry in dicts((indexed or {}).get("agents")):
+            docs, sessions = usage.get(agent_id(entry.get("id")), (0, 0))
+            usage[agent_id(entry.get("id"))] = (docs + entry.get("docs", 0), sessions + entry.get("sessions", 0))
+        launchers = glob(f"{HOME}/.local/share/applications/omarchy-agent-*.desktop")
+        installed = {agent_id(launcher_agent(path)) for path in launchers}
+        live = [item["agent"] for item in items]
+
+        out = []
+        for agent, (name, binary) in self.agents.items():
+            docs, sessions = usage.get(agent, (0, 0))
+            is_installed = agent in installed or bool(which(binary))
+            if agent in usage or agent in live or is_installed:
+                dark, light = icons(ICONS.get(agent, agent))
+                out.append({
+                    "id": agent, "name": name, "prefix": f"{agent}:", "aliases": ALIASES.get(agent, [agent]),
+                    "svg_dark": dark, "svg_light": light, "sessions": sessions, "docs": docs,
+                    "live": live.count(agent), "installed": is_installed,
+                })
+        return sorted(out, key=lambda a: (-a["sessions"], -a["live"], not a["installed"], a["name"].lower()))
+
+
+def launcher_agent(path):
+    return os.path.basename(path)[len("omarchy-agent-"):-len(".desktop")]
+
+
+def icons(stem):
+    if not os.path.isfile(f"{ASSETS}/{stem}.svg"):
+        stem = "local"
+    dark, light = f"{ASSETS}/{stem}.svg", f"{ASSETS}/{stem}-light.svg"
+    dark = dark if os.path.isfile(dark) else ""
+    return dark, light if os.path.isfile(light) else dark
+
+
+def live_item(source, target, agent, status, title, subtitle, detail, cwd="", **extra):
+    return {
+        "key": f"{source}:{target}", "source": source, "action": f"focus-{source}", "target_id": target,
+        "agent": agent, "proto": agent, "status": status, "status_label": STATUS_LABELS[status],
+        "title": title, "subtitle": subtitle, "detail": detail, "cwd": cwd,
+        "session_id": "", "pane_id": "", "machine": "local", "ts_sec": int(time.time()),
+    } | extra
+
+
+def herdr_items(data, catalog):
+    for entry in dicts(((data or {}).get("result") or {}).get("agents")):
+        pane = str(entry.get("pane_id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9:_-]+", pane):
             continue
-        while t.startswith(("#", ">")):
-            t = t[1:].lstrip()
-        if t.startswith("- "):
-            t = "• " + t[2:]
-        t = t.replace("**", "").replace("`", "")
-        if t:
-            lines.append(t)
+        status = STATUS_WORDS.get(str(entry.get("agent_status")).lower(), "live")
+        agent = agent_id(entry.get("agent"))
+        name = catalog.name(agent)
+        cwd = str(entry.get("foreground_cwd") or entry.get("cwd") or "")
+        place = short_path(cwd)
+        title = str(entry.get("terminal_title_stripped") or "").strip()
+        if title.lower() in ("", agent, name.lower()):
+            title = os.path.basename(cwd.rstrip("/")) or name
+        detail = {
+            "waiting": f"Waiting for your input in Herdr pane {pane} ({place or '~'})",
+            "running": f"Actively working in Herdr pane {pane} ({place or '~'})",
+        }.get(status, f"Live {name} pane ({pane}) in {place or '~'}")
+        yield live_item("herdr", pane, agent, status, title, f"Herdr · {place}" if place else "Herdr", detail,
+                        cwd, pane_id=pane, session_id=str((entry.get("agent_session") or {}).get("value") or ""))
+
+
+def hc_items(data, catalog):
+    for entry in dicts((data or {}).get("terminals")):
+        address = str(entry.get("address") or "").strip()
+        raw_agent = str(entry.get("agent") or "").strip().lower()
+        machine = address.split("/")[0] if "/" in address else "local"
+        if not address or (machine == "local" and raw_agent in PLAIN_SHELLS):
+            continue
+        agent = agent_id(raw_agent)
+        cwd = str(entry.get("cwd") or "")
+        yield live_item(
+            "hc", address, agent, STATUS_WORDS.get(str(entry.get("state")).lower(), "live"),
+            str(entry.get("where") or "").strip() or address,
+            f"{machine} · {short_path(cwd)}" if cwd else machine,
+            f"Live {catalog.name(agent)} terminal ({address}) on {machine}",
+            cwd, machine=machine, proto=agent if agent in catalog.agents else "hc")
+
+
+def window_items(clients, catalog):
+    for client in dicts(clients):
+        address = str(client.get("address") or "").strip()
+        window_class = str(client.get("class") or client.get("initialClass") or "").strip().lower()
+        agent, name = catalog.classes.get(window_class, ("", ""))
+        is_agent_terminal = f"{window_class}.".startswith("org.omarchy.agent.")
+        if not address or not (agent or is_agent_terminal):
+            continue
+        running, cwd = process_agent(client.get("pid") or 0, catalog.binaries)
+        if not agent:
+            agent = agent_id(window_class[len("org.omarchy.agent."):])
+            agent = running if agent == "agent" else agent
+            name = catalog.name(agent)
+        title = str(client.get("title") or "").strip() or name
+        workspace = (client.get("workspace") or {}).get("id") or 0
+        where = f"Workspace {workspace}" if workspace > 0 else "Window"
+        yield live_item("window", address, agent, "live", title,
+                        f"{where} · {short_path(cwd) or catalog.name(agent)}",
+                        f"Running window ({title}) on {where}", cwd, key=f"win:{address}")
+
+
+def process_agent(pid, binaries):
+    """(agent, cwd) of the deepest agent process under a window, so cwd is the agent's own."""
+    levels = [[pid]] if pid > 0 else []
+    while levels and levels[-1] and len(levels) < 6:
+        levels.append([
+            int(child) for parent in levels[-1] for path in glob(f"/proc/{parent}/task/*/children")
+            for child in read_proc(path).split()
+        ])
+    fallback = ""
+    for process in (p for level in reversed(levels) for p in level):
+        agent = command_agent(read_proc(f"/proc/{process}/cmdline").decode("utf-8", "ignore").split("\0"), binaries)
+        try:
+            cwd = os.readlink(f"/proc/{process}/cwd")
+        except OSError:
+            cwd = ""
+        if agent:
+            return agent, cwd
+        fallback = fallback or cwd
+    return "agent", fallback
+
+
+def read_proc(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def command_agent(argv, binaries):
+    """Agent run by a command line. Only looks at programs, never at path arguments like `--dir ~/amp`."""
+    argv = [arg for arg in argv if arg]
+    while argv:
+        program = os.path.basename(argv.pop(0)).lower()
+        if program in binaries:
+            return binaries[program]
+        if program == "omarchy-agent":
+            match = re.search(r"\0--agent[=\0]([^\0]+)", "\0" + "\0".join(argv))
+            return agent_id(match[1]) if match else ""
+        if program in SHELLS and argv and re.match(r"-\w*c", argv[0]):
+            return ""
+        if program not in SHELLS | WRAPPERS | RUNTIMES:
+            return ""
+        while argv and (argv[0].startswith("-") or (program not in RUNTIMES and "=" in argv[0])):
+            argv.pop(0)
+        if program in RUNTIMES:
+            return binaries.get(os.path.basename(argv[0]).lower(), "") if argv else ""
+    return ""
+
+
+class T3:
+    """Read-only view of T3 Code's state database; a missing table or column reads as no rows."""
+
+    def __init__(self):
+        self.conn = sqlite3.connect(f"file:{HOME}/.t3/userdata/statev2.sqlite?mode=ro", uri=True, timeout=0.35)
+
+    def rows(self, sql, *params):
+        try:
+            return self.conn.execute(sql, params).fetchall()
+        except sqlite3.Error:
+            return []
+
+    def latest(self, sql):
+        """{thread id: rest of its newest row}, for a query ordered newest first."""
+        return {row[0]: row[1:] for row in reversed(self.rows(sql)) if row[0]}
+
+    def value(self, sql, *params):
+        rows = self.rows(sql, *params)
+        return str(rows[0][0] or "") if rows else ""
+
+    def thread(self, thread_id):
+        """(id to open, title, provider, updated_at, workspace), or None if it or a parent is gone.
+
+        Opens the parent only for subagents, so a fork opens itself.
+        """
+        found = None
+        for _ in range(9):
+            row = self.rows("""
+                SELECT t.thread_id, t.title, t.default_provider, t.updated_at, COALESCE(p.workspace_root, ''),
+                       COALESCE(t.deleted_at, '') || COALESCE(t.archived_at, ''),
+                       json_extract(t.payload_json, '$.lineage.relationshipToParent'),
+                       json_extract(t.payload_json, '$.lineage.parentThreadId')
+                FROM orchestration_v2_projection_threads t
+                LEFT JOIN projection_projects p ON p.project_id = t.project_id
+                WHERE t.thread_id = ?""", thread_id)
+            if not row:
+                break
+            opened, title, provider, updated, workspace, gone, relation, thread_id = row[0]
+            if gone:
+                return None
+            found = (opened, *found[1:4], workspace or found[4]) if found else (
+                opened, title, provider, updated, workspace)
+            if relation != "subagent":
+                break
+        return found
+
+
+def t3_items():
+    try:
+        t3 = T3()
+    except sqlite3.Error:
+        return
+    waiting = t3.latest("""
+        SELECT thread_id, kind, created_at, payload_json FROM orchestration_v2_projection_runtime_requests
+        WHERE status = 'pending' ORDER BY created_at DESC""")
+    running = t3.latest("""
+        SELECT thread_id, provider, requested_at, json_extract(payload_json, '$.modelSelection.model')
+        FROM orchestration_v2_projection_runs WHERE status = 'running' ORDER BY requested_at DESC""")
+    sessions = t3.latest("""
+        SELECT thread_id, provider, updated_at, COALESCE(NULLIF(model, ''), json_extract(payload_json, '$.model')),
+               json_extract(payload_json, '$.cwd')
+        FROM orchestration_v2_projection_provider_sessions
+        WHERE status IN ('ready', 'running', 'starting') ORDER BY updated_at DESC""")
+
+    for thread_id in waiting.keys() | running.keys() | sessions.keys():
+        thread = t3.thread(thread_id)
+        if not thread:
+            continue
+        opened, title, provider, updated, workspace = thread
+        run_provider, run_since, run_model = running.get(thread_id, ("", "", ""))
+        session_provider, session_since, session_model, session_cwd = sessions.get(thread_id, ("", "", "", ""))
+        kind, asked, request = waiting.get(thread_id, ("", "", ""))
+        if thread_id in waiting:
+            status, since = "waiting", asked
+        elif thread_id in running:
+            status, since = "running", run_since
+        else:
+            status, since = "live", session_since
+        label = "Approval needed" if "approval" in (kind or "") else STATUS_LABELS[status]
+
+        agent = agent_id(run_provider or session_provider or provider)
+        cwd = session_cwd or workspace
+        place = short_path(cwd)
+        native_id = t3.value("""
+            SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') AS native_id
+            FROM orchestration_v2_projection_provider_threads
+            WHERE thread_id = ? AND COALESCE(native_id, '') != '' ORDER BY updated_at DESC LIMIT 1""", thread_id)
+        message = t3.value("""
+            SELECT search_text FROM orchestration_v2_projection_messages
+            WHERE thread_id = ? AND COALESCE(search_text, '') != '' ORDER BY updated_at DESC LIMIT 1""", thread_id)
+        yield live_item(
+            "t3", opened, agent, status,
+            (title or "").strip() or os.path.basename(cwd.rstrip("/")) or "T3 Code thread",
+            " · ".join(filter(None, ["T3 Code", run_model or session_model, place])),
+            request_text(request) or message_preview(message) or f"{label} in T3 Code ({place or '~'})",
+            cwd, key=f"t3:{thread_id}", status_label=label, session_id=native_id,
+            ts_sec=timestamp(since) or timestamp(updated))
+
+
+def timestamp(iso):
+    try:
+        return int(datetime.datetime.fromisoformat(iso).timestamp())
+    except (TypeError, ValueError):
+        return 0
+
+
+def request_text(payload):
+    """The question a pending T3 Code request is asking."""
+    try:
+        request = json.loads(payload or "{}")
+    except ValueError:
+        return ""
+    question = (dicts(request.get("questions")) or [{}])[0]
+    texts = [request.get(k) for k in ("prompt", "message", "question", "command")]
+    texts += [question.get("question") or question.get("prompt")]
+    return next((t.strip()[:900] for t in texts if isinstance(t, str) and t.strip()), "")
+
+
+def message_preview(text):
+    """First lines of a message, without injected context blocks and Markdown markers."""
+    wrapped = re.search(r"<(user_request|USER_REQUEST)>(.*?)(</\1>|\Z)", text, re.S)
+    text = re.split("<runtime_info>|<ADDITIONAL_METADATA>", wrapped[2] if wrapped else text)[0].strip()
+    if text.startswith(("<t3_code_instructions>", "<CONTEXT_SUMMARY>", "<system-reminder>")):
+        return ""
+    lines = []
+    for line in text.splitlines():
+        plain = re.sub(r"^[#>\s]+", "", line).rstrip()
+        plain = re.sub(r"^- ", "• ", plain).replace("**", "").replace("`", "")
+        if plain or (not line.strip() and lines and lines[-1]):
+            lines.append(plain)
         if len(lines) >= 14:
             break
     return "\n".join(lines).strip()[:900]
 
 
-def parse_herdr(data: Any, catalog: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    if not isinstance(data, dict):
-        return []
-    agents = data.get("result", {}).get("agents", [])
-    if not isinstance(agents, list):
-        return []
-
-    now = int(time.time())
-    out: list[dict[str, Any]] = []
-    for entry in agents:
-        if not isinstance(entry, dict):
-            continue
-        pane_id = str(entry.get("pane_id") or "")
-        if not is_safe_chars(pane_id, _PANE_CHARS):
-            continue
-        raw_status = str(entry.get("agent_status") or "idle").lower()
-        if raw_status in ("blocked", "waiting", "needs_input", "attention"):
-            status = "waiting"
-        elif raw_status in ("working", "running", "streaming", "busy"):
-            status = "running"
-        elif raw_status == "done":
-            status = "done"
-        else:
-            status = "live"
-
-        agent = norm_agent(str(entry.get("agent") or ""))
-        sess_obj = entry.get("agent_session")
-        session_id = str(sess_obj.get("value") or "") if isinstance(sess_obj, dict) else ""
-        cwd = str(entry.get("foreground_cwd") or entry.get("cwd") or "")
-        title = str(entry.get("terminal_title_stripped") or "").strip()
-        repo = os.path.basename(cwd.rstrip("/")) if cwd else ""
-        disp = agent_display_name(agent, catalog)
-        if not title or title.lower() in (agent, disp.lower()):
-            title = repo or disp
-
-        loc = short_path(cwd) if cwd else ""
-        subtitle = f"Herdr · {loc}" if loc else "Herdr"
-        detail = f"Live {disp} pane ({pane_id}) in {loc or '~'}"
-        if status == "waiting":
-            detail = f"Waiting for your input in Herdr pane {pane_id} ({loc or '~'})"
-        elif status == "running":
-            detail = f"Actively working in Herdr pane {pane_id} ({loc or '~'})"
-
-        out.append({
-            "key": f"herdr:{pane_id}",
-            "source": "herdr",
-            "action": "focus-herdr",
-            "agent": agent,
-            "proto": agent,
-            "status": status,
-            "status_label": STATUS_LABEL[status],
-            "title": title,
-            "subtitle": subtitle,
-            "cwd": cwd,
-            "session_id": session_id,
-            "target_id": pane_id,
-            "pane_id": pane_id,
-            "machine": "local",
-            "detail": detail,
-            "ts_sec": now,
-        })
-    return out
-
-
-def collect_t3() -> list[dict[str, Any]]:
-    if not os.path.isfile(T3_DB):
-        return []
-    conn = None
-    try:
-        conn = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=0.35)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-
-        waiting_by_tid: dict[str, dict[str, Any]] = {}
-        try:
-            for row in cur.execute(
-                """
-                SELECT thread_id, kind, created_at, payload_json
-                FROM orchestration_v2_projection_runtime_requests
-                WHERE status = 'pending'
-                ORDER BY created_at DESC
-                """
-            ):
-                tid = str(row["thread_id"] or "")
-                if tid and tid not in waiting_by_tid:
-                    waiting_by_tid[tid] = {
-                        "kind": str(row["kind"] or "user_input"),
-                        "ts_sec": parse_iso_ts(row["created_at"]),
-                        "payload": row["payload_json"] or "",
-                    }
-        except sqlite3.Error:
-            pass
-
-        running_by_tid: dict[str, dict[str, Any]] = {}
-        try:
-            for row in cur.execute(
-                """
-                SELECT thread_id, provider, requested_at, payload_json
-                FROM orchestration_v2_projection_runs
-                WHERE status = 'running'
-                ORDER BY requested_at DESC
-                """
-            ):
-                tid = str(row["thread_id"] or "")
-                if not tid or tid in running_by_tid:
-                    continue
-                model = ""
-                try:
-                    ms = json.loads(row["payload_json"] or "{}").get("modelSelection")
-                    if isinstance(ms, dict):
-                        model = str(ms.get("model") or "")
-                except Exception:
-                    pass
-                running_by_tid[tid] = {
-                    "provider": str(row["provider"] or ""),
-                    "model": model,
-                    "ts_sec": parse_iso_ts(row["requested_at"]),
-                }
-        except sqlite3.Error:
-            pass
-
-        session_by_tid: dict[str, dict[str, Any]] = {}
-        try:
-            for row in cur.execute(
-                """
-                SELECT thread_id, provider, status, model, updated_at, payload_json
-                FROM orchestration_v2_projection_provider_sessions
-                WHERE status IN ('ready', 'running', 'starting')
-                  AND thread_id IS NOT NULL AND thread_id != ''
-                ORDER BY updated_at DESC
-                """
-            ):
-                tid = str(row["thread_id"] or "")
-                if not tid or tid in session_by_tid:
-                    continue
-                cwd = ""
-                model = str(row["model"] or "")
-                try:
-                    p = json.loads(row["payload_json"] or "{}")
-                    cwd = str(p.get("cwd") or "")
-                    if not model:
-                        model = str(p.get("model") or "")
-                except Exception:
-                    pass
-                session_by_tid[tid] = {
-                    "provider": str(row["provider"] or ""),
-                    "cwd": cwd,
-                    "model": model,
-                    "ts_sec": parse_iso_ts(row["updated_at"]),
-                }
-        except sqlite3.Error:
-            pass
-
-        all_tids = tuple(set(waiting_by_tid) | set(running_by_tid) | set(session_by_tid))
-        if not all_tids:
-            return []
-
-        placeholders = ",".join("?" for _ in all_tids)
-
-        # Single recursive CTE: resolves metadata + climbs subagent lineage + rejects threads
-        # whose own record OR subagent ancestor is deleted or archived (forked threads stay intact).
-        thread_meta: dict[str, dict[str, Any]] = {}
-        for row in cur.execute(
-            f"""
-            WITH RECURSIVE chain(
-              orig_tid, cur_tid, title, default_provider, updated_at, project_id,
-              rel, parent_tid, is_dead, depth
-            ) AS (
-              SELECT t.thread_id, t.thread_id, t.title, t.default_provider, t.updated_at, t.project_id,
-                     COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), ''),
-                     COALESCE(json_extract(t.payload_json, '$.lineage.parentThreadId'), ''),
-                     CASE WHEN COALESCE(t.deleted_at, '') != '' OR COALESCE(t.archived_at, '') != '' THEN 1 ELSE 0 END,
-                     0
-              FROM orchestration_v2_projection_threads t
-              WHERE t.thread_id IN ({placeholders})
-              UNION ALL
-              SELECT c.orig_tid, t2.thread_id, c.title, c.default_provider, c.updated_at,
-                     COALESCE(t2.project_id, c.project_id),
-                     COALESCE(json_extract(t2.payload_json, '$.lineage.relationshipToParent'), ''),
-                     COALESCE(json_extract(t2.payload_json, '$.lineage.parentThreadId'), ''),
-                     CASE WHEN c.is_dead = 1 OR COALESCE(t2.deleted_at, '') != '' OR COALESCE(t2.archived_at, '') != '' THEN 1 ELSE 0 END,
-                     c.depth + 1
-              FROM chain c
-              JOIN orchestration_v2_projection_threads t2 ON t2.thread_id = c.parent_tid
-              WHERE c.rel = 'subagent' AND c.parent_tid != '' AND c.depth < 8
-            ),
-            ranked AS (
-              SELECT *, ROW_NUMBER() OVER (PARTITION BY orig_tid ORDER BY depth DESC) AS rn
-              FROM chain
-            )
-            SELECT r.orig_tid, r.cur_tid AS jump_tid, r.title, r.default_provider, r.updated_at,
-                   COALESCE(p.workspace_root, '') AS workspace_root
-            FROM ranked r
-            LEFT JOIN projection_projects p ON p.project_id = r.project_id
-            WHERE r.rn = 1 AND r.is_dead = 0
-            """,
-            all_tids,
-        ):
-            tid = str(row["orig_tid"])
-            thread_meta[tid] = {
-                "jump_tid": str(row["jump_tid"] or tid),
-                "title": str(row["title"] or "").strip(),
-                "provider": str(row["default_provider"] or ""),
-                "updated_at": parse_iso_ts(row["updated_at"]),
-                "workspace_root": str(row["workspace_root"] or ""),
-            }
-
-        if not thread_meta:
-            return []
-
-        active_tids = tuple(thread_meta.keys())
-        ap = ",".join("?" for _ in active_tids)
-
-        native_by_tid: dict[str, str] = {}
-        try:
-            for row in cur.execute(
-                f"""
-                SELECT thread_id,
-                       json_extract(payload_json, '$.nativeThreadRef.nativeId') AS native_id
-                FROM orchestration_v2_projection_provider_threads
-                WHERE thread_id IN ({ap})
-                ORDER BY updated_at DESC
-                """,
-                active_tids,
-            ):
-                tid = str(row["thread_id"] or "")
-                nid = str(row["native_id"] or "")
-                if tid and nid and tid not in native_by_tid:
-                    native_by_tid[tid] = nid
-        except sqlite3.Error:
-            pass
-
-        latest_msg_by_tid: dict[str, str] = {}
-        try:
-            for row in cur.execute(
-                f"""
-                SELECT thread_id, txt FROM (
-                  SELECT thread_id, COALESCE(search_text, '') AS txt,
-                         ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY updated_at DESC) AS rn
-                  FROM orchestration_v2_projection_messages
-                  WHERE thread_id IN ({ap}) AND COALESCE(search_text, '') != ''
-                ) WHERE rn = 1
-                """,
-                active_tids,
-            ):
-                tid = str(row["thread_id"] or "")
-                cleaned = clean_t3_preview(str(row["txt"] or ""))
-                if tid and cleaned:
-                    latest_msg_by_tid[tid] = cleaned
-        except sqlite3.Error:
-            pass
-
-        def extract_request_text(raw_payload: str) -> str:
-            if not raw_payload:
-                return ""
-            try:
-                p = json.loads(raw_payload)
-                for k in ("prompt", "message", "question", "command"):
-                    v = p.get(k)
-                    if isinstance(v, str) and v.strip():
-                        return v.strip()[:900]
-                qs = p.get("questions")
-                if isinstance(qs, list) and qs and isinstance(qs[0], dict):
-                    qtxt = qs[0].get("question") or qs[0].get("prompt")
-                    if isinstance(qtxt, str) and qtxt.strip():
-                        return qtxt.strip()[:900]
-            except Exception:
-                pass
-            return ""
-
-        out: list[dict[str, Any]] = []
-        for tid, meta in thread_meta.items():
-            w = waiting_by_tid.get(tid)
-            r = running_by_tid.get(tid)
-            s = session_by_tid.get(tid)
-
-            if w:
-                status = "waiting"
-                status_label = "Approval needed" if "approval" in w["kind"] else "Needs input"
-                ts_sec = w["ts_sec"] or meta["updated_at"]
-            elif r:
-                status = "running"
-                status_label = "Running"
-                ts_sec = r["ts_sec"] or meta["updated_at"]
-            else:
-                status = "live"
-                status_label = "Live"
-                ts_sec = (s["ts_sec"] if s else 0) or meta["updated_at"]
-
-            raw_prov = (r["provider"] if r else "") or (s["provider"] if s else "") or meta["provider"]
-            agent = norm_agent(raw_prov)
-            cwd = (s["cwd"] if s else "") or meta["workspace_root"]
-            model = (r["model"] if r else "") or (s["model"] if s else "")
-
-            title = meta["title"] or (os.path.basename(cwd.rstrip("/")) if cwd else "T3 Code thread")
-            loc = short_path(cwd) if cwd else ""
-            sub_parts = ["T3 Code"]
-            if model:
-                sub_parts.append(model)
-            if loc:
-                sub_parts.append(loc)
-            subtitle = " · ".join(sub_parts)
-
-            req_preview = extract_request_text(w["payload"]) if w else ""
-            detail = req_preview or latest_msg_by_tid.get(tid, "") or f"{status_label} in T3 Code ({loc or '~'})"
-
-            out.append({
-                "key": f"t3:{tid}",
-                "source": "t3",
-                "action": "focus-t3",
-                "agent": agent,
-                "proto": agent,
-                "status": status,
-                "status_label": status_label,
-                "title": title,
-                "subtitle": subtitle,
-                "cwd": cwd,
-                "session_id": native_by_tid.get(tid, ""),
-                "target_id": meta["jump_tid"],
-                "pane_id": "",
-                "machine": "local",
-                "detail": detail,
-                "ts_sec": ts_sec,
-            })
-        return out
-    except Exception:
-        return []
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-
-def parse_hc(data: Any, catalog: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    if not isinstance(data, dict):
-        return []
-    terms = data.get("terminals", [])
-    if not isinstance(terms, list):
-        return []
-
-    now = int(time.time())
-    out: list[dict[str, Any]] = []
-    for entry in terms:
-        if not isinstance(entry, dict):
-            continue
-        addr = str(entry.get("address") or "").strip()
-        if not addr:
-            continue
-        raw_agent = str(entry.get("agent") or "").strip().lower()
-        is_remote = "/" in addr
-        machine = addr.split("/", 1)[0] if is_remote else "local"
-
-        if not is_remote and raw_agent in PLAIN_SHELLS:
-            continue
-
-        raw_state = str(entry.get("state") or "live").lower()
-        if raw_state in ("waiting", "blocked", "needs_input", "attention"):
-            status = "waiting"
-        elif raw_state in ("working", "running", "busy"):
-            status = "running"
-        elif raw_state == "done":
-            status = "done"
-        else:
-            status = "live"
-
-        agent = norm_agent(raw_agent)
-        cwd = str(entry.get("cwd") or "")
-        where = str(entry.get("where") or "").strip()
-        title = where or addr
-        subtitle = f"{machine} · {short_path(cwd)}" if cwd else machine
-        detail = f"Live {agent_display_name(agent, catalog)} terminal ({addr}) on {machine}"
-
-        out.append({
-            "key": f"hc:{addr}",
-            "source": "hc",
-            "action": "focus-hc",
-            "agent": agent,
-            "proto": agent if agent in catalog else "hc",
-            "status": status,
-            "status_label": STATUS_LABEL[status],
-            "title": title,
-            "subtitle": subtitle,
-            "cwd": cwd,
-            "session_id": "",
-            "target_id": addr,
-            "pane_id": "",
-            "machine": machine,
-            "detail": detail,
-            "ts_sec": now,
-        })
-    return out
-
-
-def match_cmdline_agent(parts: list[str], bin_to_agent: dict[str, str]) -> str:
-    """Identify an agent from argv[0] (and wrapper args) without false-matching directory paths."""
-    if not parts:
-        return ""
-    idx = 0
-    # Unwrap common shell/env wrappers (never match arbitrary path arguments like `--dir ~/Work/amp`).
-    while idx < len(parts):
-        exe = os.path.basename(parts[idx]).lower()
-        if exe in bin_to_agent:
-            return bin_to_agent[exe]
-        if exe == "omarchy-agent":
-            j = idx + 1
-            while j < len(parts):
-                arg = parts[j]
-                if arg == "--agent" and j + 1 < len(parts):
-                    return norm_agent(parts[j + 1])
-                if arg.startswith("--agent="):
-                    return norm_agent(arg[8:])
-                j += 1
-            return ""
-        if exe in RUNTIME_BINS:
-            # e.g. `node /usr/bin/claude ...` or `bun /path/to/opencode ...`
-            j = idx + 1
-            while j < len(parts) and parts[j].startswith("-"):
-                j += 1
-            if j < len(parts):
-                script = os.path.basename(parts[j]).lower()
-                if script in bin_to_agent:
-                    return bin_to_agent[script]
-            return ""
-        if exe in WRAPPER_BINS:
-            idx += 1
-            # For `bash -c <script> _ <title> <cmd> ...`, do not scan script text.
-            if exe in ("bash", "sh", "zsh", "fish", "dash"):
-                if idx < len(parts) and parts[idx].startswith("-") and "c" in parts[idx]:
-                    # Skip `-c`/`-lc`, script body, arg0 (`_`), and optional title when launched by Recall.
-                    return ""
-            while idx < len(parts) and (parts[idx].startswith("-") or "=" in parts[idx]):
-                idx += 1
-            continue
-        return ""
-    return ""
-
-
-def inspect_proc_agent(pid: int, bin_to_agent: dict[str, str]) -> tuple[str, str]:
-    """BFS up to depth 5 under /proc/<pid> and return the deepest matching agent + its real cwd."""
-    queue: list[tuple[int, int]] = [(pid, 0)]
-    seen: set[int] = {pid}
-    nodes: list[tuple[int, int]] = []
-
-    while queue:
-        cur, depth = queue.pop(0)
-        nodes.append((depth, cur))
-        if depth >= 5:
-            continue
-        task_dir = f"/proc/{cur}/task"
-        try:
-            tids = os.listdir(task_dir)
-        except OSError:
-            continue
-        for tid in tids:
-            try:
-                with open(os.path.join(task_dir, tid, "children"), "r", encoding="utf-8", errors="ignore") as f:
-                    for tok in f.read().split():
-                        if tok.isdigit():
-                            cpid = int(tok)
-                            if cpid not in seen:
-                                seen.add(cpid)
-                                queue.append((cpid, depth + 1))
-            except OSError:
-                continue
-
-    # Prefer deepest matching descendant so cwd reflects the agent process, not the terminal wrapper.
-    nodes.sort(key=lambda pair: -pair[0])
-    fallback_cwd = ""
-    for _, p in nodes:
-        try:
-            with open(f"/proc/{p}/cmdline", "rb") as f:
-                raw = f.read()
-            parts = [x.decode("utf-8", "ignore") for x in raw.split(b"\x00") if x]
-            aid = match_cmdline_agent(parts, bin_to_agent)
-            if aid:
-                try:
-                    cwd = os.readlink(f"/proc/{p}/cwd")
-                except OSError:
-                    cwd = ""
-                return aid, cwd
-            if not fallback_cwd:
-                try:
-                    fallback_cwd = os.readlink(f"/proc/{p}/cwd")
-                except OSError:
-                    pass
-        except OSError:
-            continue
-    return "agent", fallback_cwd
-
-
-def parse_hyprland_agents(
-    clients: Any,
-    catalog: dict[str, dict[str, Any]],
-    wm_classes: dict[str, tuple[str, str]],
-    bin_to_agent: dict[str, str],
-) -> list[dict[str, Any]]:
-    if not isinstance(clients, list):
-        return []
-
-    now = int(time.time())
-    out: list[dict[str, Any]] = []
-    for c in clients:
-        if not isinstance(c, dict):
-            continue
-        addr = str(c.get("address") or "").strip()
-        cls_l = str(c.get("class") or c.get("initialClass") or "").strip().lower()
-        if not addr or not cls_l or cls_l in ("org.omarchy.herdr", "com.t3tools.t3code"):
-            continue
-
-        ws_obj = c.get("workspace")
-        ws_id = ws_obj.get("id") if isinstance(ws_obj, dict) else None
-        ws_label = f"Workspace {ws_id}" if isinstance(ws_id, int) and ws_id > 0 else "Window"
-        title = str(c.get("title") or "").strip()
-        pid = int(c.get("pid") or 0)
-
-        agent = ""
-        cwd = ""
-        if cls_l in wm_classes:
-            agent, fallback_title = wm_classes[cls_l]
-            if pid > 0:
-                _, cwd = inspect_proc_agent(pid, bin_to_agent)
-            if not title:
-                title = fallback_title
-        elif cls_l == "org.omarchy.agent" or cls_l.startswith("org.omarchy.agent."):
-            suffix = cls_l[len("org.omarchy.agent."):] if cls_l.startswith("org.omarchy.agent.") else ""
-            if suffix:
-                agent = norm_agent(suffix)
-            if pid > 0:
-                detected, cwd = inspect_proc_agent(pid, bin_to_agent)
-                if not agent or agent == "agent":
-                    agent = detected
-            agent = agent or "agent"
-            if not title:
-                title = agent_display_name(agent, catalog)
-        else:
-            continue
-
-        loc = short_path(cwd) if cwd else ""
-        disp = agent_display_name(agent, catalog)
-        subtitle = f"{ws_label} · {loc}" if loc else f"{ws_label} · {disp}"
-        detail = f"Running window ({title}) on {ws_label}"
-
-        out.append({
-            "key": f"win:{addr}",
-            "source": "window",
-            "action": "focus-window",
-            "agent": agent,
-            "proto": agent,
-            "status": "live",
-            "status_label": STATUS_LABEL["live"],
-            "title": title,
-            "subtitle": subtitle,
-            "cwd": cwd,
-            "session_id": "",
-            "target_id": addr,
-            "pane_id": "",
-            "machine": "local",
-            "detail": detail,
-            "ts_sec": now,
-        })
-    return out
-
-
-def collect_omarchy_agents(
-    live_items: list[dict[str, Any]],
-    idx_data: Any,
-    catalog: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
-    indexed_map: dict[str, dict[str, int]] = {}
-    if isinstance(idx_data, dict):
-        for a in idx_data.get("agents", []):
-            if isinstance(a, dict) and a.get("id"):
-                aid = norm_agent(str(a["id"]))
-                cur = indexed_map.get(aid, {"docs": 0, "sessions": 0})
-                cur["docs"] += int(a.get("docs") or 0)
-                cur["sessions"] += int(a.get("sessions") or 0)
-                indexed_map[aid] = cur
-
-    live_counts: dict[str, int] = {}
-    for lv in live_items:
-        aid = norm_agent(str(lv.get("agent") or ""))
-        if aid in catalog:
-            live_counts[aid] = live_counts.get(aid, 0) + 1
-
-    installed_set: set[str] = set()
-    user_apps = os.path.join(HOME, ".local", "share", "applications")
-    if os.path.isdir(user_apps):
-        try:
-            for fname in os.listdir(user_apps):
-                if fname.startswith("omarchy-agent-") and fname.endswith(".desktop"):
-                    raw = fname[len("omarchy-agent-"):-len(".desktop")]
-                    installed_set.add(norm_agent(raw))
-        except OSError:
-            pass
-
-    for aid, meta in catalog.items():
-        b = str(meta.get("bin") or "")
-        if b and find_in_path(b):
-            installed_set.add(aid)
-
-    all_ids = set(indexed_map) | set(live_counts) | installed_set
-    out: list[dict[str, Any]] = []
-    for aid in all_ids:
-        meta = catalog.get(aid)
-        if not meta:
-            continue
-        svg_dark, svg_light = resolve_agent_svgs(aid, catalog)
-        idx = indexed_map.get(aid, {"docs": 0, "sessions": 0})
-        out.append({
-            "id": aid,
-            "name": str(meta["name"]),
-            "prefix": f"{aid}:",
-            "aliases": list(meta.get("aliases", [aid])),
-            "svg_dark": svg_dark,
-            "svg_light": svg_light,
-            "sessions": idx["sessions"],
-            "docs": idx["docs"],
-            "live": live_counts.get(aid, 0),
-            "installed": aid in installed_set,
-        })
-
-    out.sort(key=lambda x: (-x["sessions"], -x["live"], 0 if x["installed"] else 1, x["name"].lower()))
-    return out
-
-
-def clean_terminal_output(raw: str) -> str:
-    import re
-    clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", raw)
-    clean = re.sub(r"([─━═\-_])\1{24,}", lambda m: m.group(1) * 32, clean)
-    lines = [ln.rstrip() for ln in clean.splitlines()]
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    while lines and not lines[-1].strip():
-        lines.pop()
+def read_terminal(*cmd):
+    """Last 40 lines of a terminal, without escape sequences and overlong rules."""
+    text = finish(start(*cmd), 1.2).decode("utf-8", "replace")
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+    text = re.sub(r"([─━═\-_])\1{24,}", lambda m: m[1] * 32, text)
+    lines = "\n".join(line.rstrip() for line in text.splitlines()).strip("\n").split("\n")
     return "\n".join(lines[-40:])
 
 
-def read_herdr_pane(pane_id: str) -> str:
-    if not is_safe_chars(pane_id, _PANE_CHARS) or not os.path.exists(HERDR_BIN):
-        return ""
+def collect(source):
+    """A source with unexpected data loses its own items, not everyone's."""
     try:
-        proc = subprocess.run(
-            [HERDR_BIN, "agent", "read", pane_id, "--source", "recent", "--lines", "45", "--format", "text"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=1.0,
-            check=False,
-            text=True,
-        )
-        return clean_terminal_output(proc.stdout) if proc.returncode == 0 else ""
-    except Exception:
-        return ""
+        return list(source)
+    except Exception as error:
+        print(f"omarchy-recall-live: {source.__name__}: {error!r}", file=sys.stderr)
+        return []
 
 
-def read_hc_terminal(addr: str) -> str:
-    if not is_safe_chars(addr, _HC_CHARS) or not os.path.exists(HC_BIN):
-        return ""
-    try:
-        proc = subprocess.run(
-            [HC_BIN, "read", addr],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=1.2,
-            check=False,
-            text=True,
-        )
-        return clean_terminal_output(proc.stdout) if proc.returncode == 0 else ""
-    except Exception:
-        return ""
+def snapshot():
+    herdr = start(HERDR, "agent", "list")
+    hc = start(HC, "ls", "--json")
+    hyprland = start(which("hyprctl") or "/usr/bin/hyprctl", "clients", "-j")
+    indexed = start(f"{HOME}/.local/bin/omarchy-recall", "agents", "--json")
 
-
-def main() -> int:
-    args = sys.argv[1:]
-    if len(args) == 2 and args[0] == "--read-pane":
-        text = read_herdr_pane(args[1])
-        if text:
-            sys.stdout.write(text)
-            return 0
-        return 1
-
-    if len(args) == 2 and args[0] == "--read-hc":
-        text = read_hc_terminal(args[1])
-        if text:
-            sys.stdout.write(text)
-            return 0
-        return 1
-
-    # Deterministic synthetic fixture override for zero-PII demos & offscreen visual tests.
-    fixture_path = os.environ.get("RECALL_LIVE_FIXTURE", "")
-    if fixture_path and os.path.isfile(fixture_path):
-        try:
-            with open(fixture_path, "r", encoding="utf-8") as f:
-                sys.stdout.write(f.read().strip() + "\n")
-            return 0
-        except OSError:
-            pass
-
-    # Launch all 4 external probes concurrently before reading local SQLite & .desktop files.
-    p_herdr = spawn_json_cmd([HERDR_BIN, "agent", "list"])
-    p_hc = spawn_json_cmd([HC_BIN, "ls", "--json"])
-    p_hypr = spawn_json_cmd([HYPRCTL_BIN, "clients", "-j"])
-    p_agents = spawn_json_cmd([RECALL_BIN, "agents", "--json"])
-
-    catalog, wm_classes, bin_to_agent = load_omarchy_catalog()
-    t3_items = collect_t3()
-
-    herdr_items = parse_herdr(finish_json_cmd(p_herdr, 1.0), catalog)
-    hc_items = parse_hc(finish_json_cmd(p_hc, 1.0), catalog)
-    hypr_items = parse_hyprland_agents(finish_json_cmd(p_hypr, 0.8), catalog, wm_classes, bin_to_agent)
-    idx_data = finish_json_cmd(p_agents, 0.8)
-
-    items = herdr_items + t3_items + hc_items + hypr_items
-    items.sort(key=lambda x: (STATUS_RANK.get(x["status"], 9), -(x.get("ts_sec") or 0), x["title"].lower()))
-    agents = collect_omarchy_agents(items, idx_data, catalog)
-
-    waiting = sum(1 for x in items if x["status"] == "waiting")
-    running = sum(1 for x in items if x["status"] == "running")
-    done = sum(1 for x in items if x["status"] == "done")
-    live = sum(1 for x in items if x["status"] == "live")
-
-    payload = {
+    catalog = Catalog()
+    items = [
+        *collect(t3_items()),
+        *collect(herdr_items(finish_json(herdr), catalog)),
+        *collect(hc_items(finish_json(hc), catalog)),
+        *collect(window_items(finish_json(hyprland, 0.8), catalog)),
+    ]
+    items.sort(key=lambda i: (STATUS_RANK.index(i["status"]), -i["ts_sec"], i["title"].lower()))
+    statuses = [item["status"] for item in items]
+    return {
         "generated_at": int(time.time()),
-        "counts": {
-            "waiting": waiting,
-            "running": running,
-            "done": done,
-            "live": live,
-            "total": len(items),
-        },
+        "counts": {status: statuses.count(status) for status in STATUS_LABELS} | {"total": len(items)},
         "items": items,
-        "agents": agents,
+        "agents": catalog.summary(items, finish_json(indexed, 0.8)),
     }
-    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+
+
+def main(args):
+    if len(args) == 2 and args[0] in ("--read-pane", "--read-hc"):
+        text = ""
+        if args[0] == "--read-pane" and re.fullmatch(r"[A-Za-z0-9:_-]+", args[1]):
+            text = read_terminal(HERDR, "agent", "read", args[1], "--source", "recent", "--lines", "45",
+                                 "--format", "text")
+        elif args[0] == "--read-hc" and re.fullmatch(r"[A-Za-z0-9._/-]+", args[1]):
+            text = read_terminal(HC, "read", args[1])
+        sys.stdout.write(text)
+        return 0 if text else 1
+
+    fixture = os.environ.get("RECALL_LIVE_FIXTURE", "")
+    if os.path.isfile(fixture):
+        with open(fixture, encoding="utf-8") as f:
+            print(f.read().strip())
+    else:
+        print(json.dumps(snapshot(), separators=(",", ":")))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main(sys.argv[1:]))

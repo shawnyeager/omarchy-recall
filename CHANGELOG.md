@@ -2,6 +2,23 @@
 
 All notable changes to Omarchy Recall are documented in this file.
 
+## [0.2.0] - 2026-12-27
+
+A rewrite for size: the same app in about 40% less code, with fewer dependencies.
+
+### Changed
+- `jq` and the `sqlite3` command-line tool are no longer needed. The runtime helpers use only `python3` and `wl-copy`.
+- `omarchy-recall-open` is now Python. An action takes about 27–43 ms to dispatch, up from 3–18 ms.
+- `omarchy-recall bench [text] [--runs N]` replaces `bench` and `bench-suite`.
+- `@files`-style prefixes work for every scope, and `f` and `c` are accepted as `--kind` values.
+- The Actions menu opens with its first action highlighted.
+- Benchmarks in the docs are re-measured; the 20 µs scoped-query figure published with 0.1.0 did not reproduce.
+
+### Fixed
+- `Ctrl+F` on an image now opens the file manager when the Actions menu is open.
+- A malformed T3 Code request no longer hides every live agent.
+- A failed clipboard copy now shows a notification.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added
@@ -11,4 +28,4 @@ All notable changes to Omarchy Recall are documented in this file.
 - **Live agent discovery (`omarchy-recall-live`)**: Parallel non-blocking probes across Herdr, T3 Code (`statev2.sqlite` recursive subagent CTE), `herdr-core` (`hc`), and Hyprland (`hyprctl clients -j` + depth-5 `/proc` BFS) in ~43 ms.
 - **OS action dispatcher (`omarchy-recall-open`)**: Focus-before-spawn live Herdr panes (~3 ms), T3 Code deep links (`t3code://threads/...`) with fork-safe subagent lineage climbing, native `omarchy-agent --cli --inline --session` resume, anti-vanish terminal wrappers, sub-2 ms Blood `clip-get` untruncated clipboard recovery, and Omarchy's native `hl.dsp.focus` Lua dispatcher.
 - **Modular Omarchy Quickshell overlay (`plugin/qml/`)**: Split-pane `RecallCard` with Quick Look preview, dynamic score-ordered search sections, contiguous `Ctrl+1`–`Ctrl+5` + `By Agent` scrollable `ScopePopover` (`Ctrl+P`), Raycast-style `ActionsPopover` (`Ctrl+K`), live next-scope `Tab` affordances, instant colon prefix chips, 3-char inline Tab completion, full `Text.PlainText` safety, and live 50-language `Commons.Translations` support.
-- **Packaging & zero-PII demo tooling**: `install.sh`, `uninstall.sh`, `packaging/PKGBUILD`, `scripts/release.sh`, `.github/workflows/release.yml`, `scripts/demo-sandbox.sh`, and `scripts/record-demo.sh`.
+- **Packaging**: `install.sh`, `uninstall.sh`, `packaging/PKGBUILD`, `scripts/release.sh`, and `.github/workflows/release.yml`.

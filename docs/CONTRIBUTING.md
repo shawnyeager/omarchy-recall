@@ -1,11 +1,11 @@
-# Development, Packaging & Zero-PII Demo Pipeline
+# Development & Packaging
 
 ## Building from Source
 
 Dependencies:
 - [Blood](https://github.com/anomalyco/bloodshot) (`0.0.23+`, with `BLOOD` and `BLOOD_STD_STORE` set if not on `PATH`)
 - `libsqlite3` (linked directly by Blood's native FFI via `package.blood`)
-- Runtime helpers: `jq`, `python3`, `wl-copy`, `sqlite3`
+- Runtime helpers: `python3` (standard library only) and `wl-copy`
 
 ```bash
 blood check
@@ -23,16 +23,16 @@ blood build --release --opt 3 --lto thin
 
 ```bash
 # 1. Check, lint, test, build, validate plugin manifest, and create dist/ tarball + SHA256SUMS
-./scripts/release.sh 0.1.0
+./scripts/release.sh 0.2.0
 
 # 2. Create annotated SemVer tag locally
-./scripts/release.sh 0.1.0 --tag
+./scripts/release.sh 0.2.0 --tag
 
 # 3. Push tag and publish GitHub Release with release notes extracted from CHANGELOG.md
-./scripts/release.sh 0.1.0 --publish
+./scripts/release.sh 0.2.0 --publish
 ```
 
-Pushing any `v*` tag also triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+Set the new version in `package.blood`, `plugin/manifest.json`, and `packaging/PKGBUILD`, and add a `CHANGELOG.md` section first; the script stops if any of them disagree. [`validate.yml`](../.github/workflows/validate.yml) checks scripts, JSON, and the C bridge on every push to `main` and pull request.
 
 ### Arch Linux / `omarchy-pkgs`
 
@@ -40,14 +40,6 @@ Pushing any `v*` tag also triggers [`.github/workflows/release.yml`](../.github/
 
 ---
 
-## Zero-PII Demo & Screenshot Capture
+## Testing Without Real Data
 
-Never capture screenshots or videos against your real `$HOME` transcripts or live desktop. Recall spawns an isolated nested Hyprland compositor silently on Omarchy's hidden agent workspace (`special:agent silent`), runs the real Omarchy shell (`quickshell -n -p /usr/share/omarchy/shell`) with Omarchy's Afterglow (Retro 82) theme and synthetic data, drives real `wtype` keystrokes, and captures real compositor frames via `grim`:
-
-```bash
-# Generates 4 clean 1080p README screenshots (assets/recall-*.png)
-# and a 1080p 30 fps feature walkthrough (demo-out/demo.mp4 + demo-out/demo.gif)
-./scripts/record-demo.sh
-```
-
-`omarchy-recall-live` honors `RECALL_LIVE_FIXTURE`, and `RecallOverlay.qml` honors `RECALL_BIN` / `RECALL_OPEN_BIN` / `RECALL_LIVE_BIN` when `HOME` points to the sandbox, guaranteeing zero real transcripts, filenames, or live panes can ever leak.
+Never capture screenshots or videos against your real `$HOME` transcripts or live desktop. Point `HOME` at a throwaway directory of synthetic sessions, set `RECALL_LIVE_FIXTURE` to a JSON file so `omarchy-recall-live` skips the real probe, and set `RECALL_BIN` / `RECALL_OPEN_BIN` / `RECALL_LIVE_BIN` to point `RecallOverlay.qml` at your build.

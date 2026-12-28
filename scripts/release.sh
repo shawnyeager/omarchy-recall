@@ -2,9 +2,9 @@
 # Reproducible SemVer release builder & tagger for Omarchy Recall.
 #
 # Usage:
-#   ./scripts/release.sh 0.1.0             # validate, test, build dist/ tarball + SHA256SUMS
-#   ./scripts/release.sh 0.1.0 --tag       # also create annotated git tag v0.1.0
-#   ./scripts/release.sh 0.1.0 --publish   # tag, push, and create GitHub Release via gh
+#   ./scripts/release.sh 0.2.0             # validate, test, build dist/ tarball + SHA256SUMS
+#   ./scripts/release.sh 0.2.0 --tag       # also create annotated git tag v0.2.0
+#   ./scripts/release.sh 0.2.0 --publish   # tag, push, and create GitHub Release via gh
 
 set -euo pipefail
 
@@ -45,14 +45,19 @@ die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 cd "$ROOT_DIR"
 
+grep -qF "version: \"${VERSION}\"" package.blood || die "package.blood is not at ${VERSION}"
+grep -qF "\"version\": \"${VERSION}\"" plugin/manifest.json || die "plugin/manifest.json is not at ${VERSION}"
+grep -qxF "pkgver=${VERSION}" packaging/PKGBUILD || die "packaging/PKGBUILD is not at ${VERSION}"
+grep -qF "## [${VERSION}]" CHANGELOG.md || die "CHANGELOG.md has no ${VERSION} section"
+
 say "1/6 Checking Blood sources, lint, and release unit tests..."
 "$BLOOD_BIN" check
 "$BLOOD_BIN" lint
 "$BLOOD_BIN" test --release
 
 say "2/6 Checking shell & Python scripts..."
-bash -n install.sh uninstall.sh omarchy-recall-open scripts/release.sh scripts/demo-sandbox.sh scripts/record-demo.sh
-python3 -m py_compile omarchy-recall-live
+bash -n install.sh uninstall.sh scripts/release.sh
+python3 -m py_compile omarchy-recall-open omarchy-recall-live
 
 say "3/6 Building optimized release binary (--release --opt 3 --lto thin)..."
 "$BLOOD_BIN" build --release --opt 3 --lto thin
@@ -63,32 +68,15 @@ DIST_DIR="$ROOT_DIR/dist"
 STAGE_NAME="omarchy-recall-${TAG}-linux-${ARCH}"
 STAGE_DIR="$DIST_DIR/$STAGE_NAME"
 rm -rf "$STAGE_DIR" "$DIST_DIR/${STAGE_NAME}.tar.gz"
-mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/plugin/qml" "$STAGE_DIR/plugin/i18n"
+mkdir -p "$STAGE_DIR/bin"
 
 install -m 755 "$ROOT_DIR/recall" "$STAGE_DIR/bin/omarchy-recall"
 rm -f "$ROOT_DIR/recall"
 install -m 755 "$ROOT_DIR/omarchy-recall-open" "$STAGE_DIR/bin/omarchy-recall-open"
 install -m 755 "$ROOT_DIR/omarchy-recall-live" "$STAGE_DIR/bin/omarchy-recall-live"
-cp -a "$ROOT_DIR/plugin/qml/." "$STAGE_DIR/plugin/qml/"
-cp -a "$ROOT_DIR/plugin/i18n/." "$STAGE_DIR/plugin/i18n/"
+cp -a "$ROOT_DIR/plugin" "$STAGE_DIR/plugin"
 install -m 644 "$ROOT_DIR/LICENSE" "$STAGE_DIR/LICENSE"
 install -m 644 "$ROOT_DIR/README.md" "$STAGE_DIR/README.md"
-
-cat > "$STAGE_DIR/plugin/manifest.json" <<JSON
-{
-  "schemaVersion": 1,
-  "id": "shawn.recall",
-  "name": "Recall",
-  "version": "${VERSION}",
-  "author": "shawn",
-  "description": "Sub-millisecond search across all Omarchy AI agents (live & history), local files, and clipboard powered by Blood.",
-  "kinds": ["overlay"],
-  "keepLoaded": true,
-  "entryPoints": {
-    "overlay": "qml/RecallOverlay.qml"
-  }
-}
-JSON
 
 if command -v omarchy >/dev/null 2>&1; then
   say "5/6 Validating staged Omarchy plugin manifest..."
@@ -121,7 +109,6 @@ if [[ $MODE == "publish" ]]; then
     show && /^## \[/ { exit }
     show { print }
   ' "$ROOT_DIR/CHANGELOG.md" > "$NOTES_FILE"
-  [[ -s $NOTES_FILE ]] || printf 'Omarchy Recall %s\n' "$TAG" > "$NOTES_FILE"
   gh release create "$TAG" \
     "$DIST_DIR/${STAGE_NAME}.tar.gz" \
     "$DIST_DIR/SHA256SUMS" \

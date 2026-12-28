@@ -7,6 +7,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "RecallModel.js" as Model
 
+// State, processes and keyboard handling. RecallCard draws it.
 Item {
   id: root
 
@@ -15,1110 +16,574 @@ Item {
   readonly property string recallBin: Quickshell.env("RECALL_BIN") || (homeDir + "/.local/bin/omarchy-recall")
   readonly property string openBin: Quickshell.env("RECALL_OPEN_BIN") || (homeDir + "/.local/bin/omarchy-recall-open")
   readonly property string liveBin: Quickshell.env("RECALL_LIVE_BIN") || (homeDir + "/.local/bin/omarchy-recall-live")
-  readonly property string agentAssetsDir: omarchyPath + "/shell/plugins/agents/assets"
 
   property bool opened: false
   property string filterText: ""
   property string activeKind: "all"
-  property int selectedIndex: 0
-  property bool cursorActive: true
+  property var hits: []
+  property var displayRows: []
+  property int selectedIndex: -1
   property bool userMovedSelection: false
-  property bool indexing: false
-  property bool silentRefresh: false
-  property bool awaitingReload: false
-  property double lastAutoReindexMs: 0
+  property int totalDocs: 0
+
+  // Search server.
   property bool hasLoaded: false
   property bool serverError: false
   property int pendingQueries: 0
-  property int staleResponses: 0
+  property int staleResponses: 0      // answers still due to a session that was closed
   property string inFlightQuery: ""
-  property string pendingActivateAction: ""
-  property string restoreTarget: ""
-  property int lastTotalDocs: 0
-  property var rawHits: []
-  property var displayRows: []
+  property string pendingAction: ""   // Enter pressed before its results arrived
 
-  // Structured live-agent state + auto-discovered Omarchy agent registry.
+  // Re-indexing.
+  property bool indexing: false       // user-requested, so shown
+  property bool awaitingReload: false
+  property double lastAutoReindexMs: 0
+  property string restoreTarget: ""   // row to reselect after the reload
+
+  // Live agents.
   property bool liveReady: false
   property bool liveRefreshQueued: false
   property var liveItems: []
-  property var liveBySession: ({})
-  property var liveCounts: ({ waiting: 0, running: 0, done: 0, live: 0, total: 0 })
-  property var agentRegistry: Model.bootstrapAgents(agentAssetsDir)
-  property var agentById: Model.buildAgentMap(agentRegistry)
+  property var agents: Model.bootstrapAgents(omarchyPath + "/shell/plugins/agents/assets")
+  readonly property var agentById: Model.agentsById(agents)
+  readonly property bool liveWaiting: liveItems.some(l => l.status === "waiting")
 
-  // Live terminal pane preview state (generation-guarded).
-  property string livePaneLoadedId: ""
-  property string livePaneText: ""
-  property bool livePaneLoading: false
-  property int paneReadGen: 0
+  // Open menu ("scopes", "actions" or "") and its highlighted item, by id so updates cannot shift it.
+  property string menu: ""
+  property string menuItemId: ""
+  readonly property var scopeItems: Model.scopeMenuItems(agents).map(
+    item => Object.assign(item, { label: nameOf(item.id) }))
+  readonly property var actionItems: actionsFor(currentHit)
+  readonly property var menuItems: menu === "scopes" ? scopeItems : menu === "actions" ? actionItems : []
 
-  // Popover state keyed by stable IDs (never raw indices).
-  property bool scopeMenuOpen: false
-  property bool actionsMenuOpen: false
-  property string popoverScopeKind: "all"
-  property string popoverActionId: "activate"
+  // Contents of the selected file or live terminal.
+  property string previewKey: ""
+  property var previewCommand: []
+  property string previewText: ""
+  property string previewStatus: ""   // "", loading, ready, binary, empty or unreadable
+  property bool previewTruncated: false
 
-  // Live file preview state.
-  property string previewLoadedPath: ""
-  property string previewFileText: ""
-  property string previewFileStatus: ""
-  property bool previewFileTruncated: false
-
-  readonly property var scopeMenuItems: Model.buildScopeMenuItems(agentRegistry)
-  readonly property string tabSuggestionKind: Model.computeTabSuggestion(filterText, activeKind, agentRegistry)
-  readonly property string nextScopeLabel: nextCycleScopeLabel(activeKind, liveItems.length, i18n.strings)
-  readonly property var actionMenuItems: actionsMenuOpen ? buildActionMenuItems(currentHit, i18n.strings) : []
-
-  readonly property var currentHit: selectedIndex >= 0 && selectedIndex < displayRows.length ? displayRows[selectedIndex] : null
-  readonly property var currentTarget: Model.targetOf(currentHit)
-  readonly property bool currentIsImage: currentTarget.proto === "file" && Model.isImagePath(currentTarget.path)
-  readonly property bool currentIsFile: currentTarget.proto === "file" && !currentIsImage
-  readonly property bool currentIsDir: currentTarget.proto === "dir"
-  readonly property bool currentIsUrl: currentTarget.proto === "clip" && Model.isUrlText(currentHit ? currentHit.snippet : "")
-  readonly property string currentLiveTermKey: currentHit
-    ? (currentHit.livePaneId
-      ? ("herdr:" + currentHit.livePaneId)
-      : (currentHit.liveSource === "hc" && currentHit.liveTargetId ? ("hc:" + currentHit.liveTargetId) : ""))
-    : ""
-  readonly property bool currentHasLivePane: Boolean(currentLiveTermKey && root.livePaneLoadedId === currentLiveTermKey && root.livePaneText.length > 0)
-  readonly property bool previewUsesCodeStyle: currentIsFile || currentIsUrl || currentHasLivePane || (currentTarget.proto === "clip" && Model.looksLikeCommand(currentHit ? currentHit.snippet : ""))
+  readonly property var currentHit: displayRows[selectedIndex] ?? null
+  readonly property bool currentIsImage: Model.isImage(currentHit)
+  readonly property bool currentIsDir: currentHit?.proto === "dir"
+  readonly property bool previewIsCode: previewStatus === "ready" || Model.isUrl(currentHit) || Model.isCommand(currentHit)
+  readonly property string previewBody: previewStatus === "ready" ? previewText : (currentHit?.snippet ?? "")
+  // Shown in place of a body: i18n key under "preview.", or "".
+  readonly property string previewNotice: currentIsDir ? "directory" : previewStatus === "ready" ? "" : previewStatus
+  readonly property string tabSuggestion: Model.tabSuggestion(filterText, activeKind, agents)
+  readonly property var cycleScopes: Model.SCOPES.filter(s => s !== "live" || liveItems.length > 0)
+  readonly property string nextScope: cycleScopes[(Math.max(0, cycleScopes.indexOf(activeKind)) + 1) % cycleScopes.length]
 
   Commons.Translations { id: i18n; directory: Qt.resolvedUrl("../i18n") }
 
   Connections {
     target: Commons.I18n
-    function onStringsChanged() {
-      if (root.opened && (root.rawHits.length > 0 || root.liveItems.length > 0)) {
-        const keep = root.currentHit ? root.currentHit.target : ""
-        root.displayRows = root.buildRows(root.rawHits)
-        root.restoreSelectionByTarget(keep)
-      }
-    }
+    function onStringsChanged() { if (root.opened) root.showRows(root.currentHit?.target) }
   }
 
-  onScopeMenuItemsChanged: {
-    if (!root.scopeMenuOpen) return
-    if (findScopeIndex(root.popoverScopeKind) < 0 && root.scopeMenuItems.length > 0) {
-      root.popoverScopeKind = String(root.scopeMenuItems[0].kind)
-    }
+  onMenuItemsChanged: {
+    if (menuItems.length && !menuItems.some(i => i.id === menuItemId)) menuItemId = menuItems[0].id
+  }
+  onCurrentHitChanged: loadPreview()
+
+  // ---- Display text -------------------------------------------------------
+
+  function nameOf(kind) {
+    return agentById[kind]?.name ?? i18n.t("scope." + kind, kind.charAt(0).toUpperCase() + kind.slice(1))
   }
 
-  onActionMenuItemsChanged: {
-    if (!root.actionsMenuOpen) return
-    if (findActionIndex(root.popoverActionId) < 0 && root.actionMenuItems.length > 0) {
-      root.popoverActionId = String(root.actionMenuItems[0].id)
-    }
+  function agentIconUrl(kind, onLight) {
+    const agent = agentById[kind]
+    const path = agent ? (onLight ? agent.svg_light : agent.svg_dark) : ""
+    return path ? Util.fileUrl(path) : ""
   }
 
-  function findScopeIndex(kind) {
-    const list = root.scopeMenuItems
-    for (let i = 0; i < list.length; i++) {
-      if (String(list[i].kind) === String(kind)) return i
-    }
-    return -1
-  }
-
-  function findActionIndex(actId) {
-    const list = root.actionMenuItems
-    for (let i = 0; i < list.length; i++) {
-      if (String(list[i].id) === String(actId)) return i
-    }
-    return -1
-  }
-
-  function scopeDisplayName(kind) {
-    const k = String(kind || "")
-    const a = root.agentById[k]
-    if (a && a.name) return String(a.name)
-    if (k === "all" || k === "live" || k === "agent" || k === "file" || k === "clip"
-        || k === "claude" || k === "codex" || k === "agy") {
-      return i18n.t("scope." + k)
-    }
-    return k ? (k.charAt(0).toUpperCase() + k.slice(1)) : ""
-  }
-
-  function sourceDisplayName(kind) {
-    const k = String(kind || "")
-    const a = root.agentById[k]
-    if (a && a.name) return String(a.name)
-    if (k === "claude" || k === "codex" || k === "agy" || k === "hc" || k === "herdr" || k === "clip" || k === "link") {
-      return i18n.t("source." + k)
-    }
-    return k ? (k.charAt(0).toUpperCase() + k.slice(1)) : ""
-  }
-
-  function primaryScopesList() {
-    return root.liveItems.length > 0
-      ? ["all", "live", "agent", "file", "clip"]
-      : ["all", "agent", "file", "clip"]
-  }
-
-  function nextCycleScopeKind() {
-    const scopes = primaryScopesList()
-    const idx = scopes.indexOf(root.activeKind)
-    const base = idx >= 0 ? idx : 0
-    return scopes[(base + 1) % scopes.length]
-  }
-
-  function nextCycleScopeLabel() {
-    return scopeDisplayName(nextCycleScopeKind())
-  }
-
-  function acceptTabSuggestion() {
-    const k = root.tabSuggestionKind
-    if (!k) return false
-    root.activeKind = k
-    root.filterText = ""
-    if (card.searchInput.text !== "") card.searchInput.text = ""
-    root.pendingActivateAction = ""
-    root.userMovedSelection = false
-    card.pointerMoveGate.reset()
-    root.sendQuery()
-    return true
-  }
-
-  function scopeIconUrl(kind, onLightSurface) {
-    const a = root.agentById[String(kind || "")]
-    if (a) {
-      const p = onLightSurface ? (a.svg_light || a.svg_dark) : (a.svg_dark || a.svg_light)
-      if (p) return Util.fileUrl(String(p))
-    }
-    return ""
-  }
-
-  function agentIconUrl(kind, onSelectedSurface) {
-    const a = root.agentById[String(kind || "")]
-    if (!a) return ""
-    // Composite translucent selectedBackground over menu.background so low-alpha white overlays
-    // on dark themes never falsely register as light surfaces.
-    const bg = Commons.Color.menu.background
-    const sel = Commons.Color.menu.selectedBackground
-    const surface = onSelectedSurface ? Qt.tint(bg, sel) : bg
-    const light = Util.luminance(surface) >= 0.5
-    const p = light ? (a.svg_light || a.svg_dark) : (a.svg_dark || a.svg_light)
-    return p ? Util.fileUrl(String(p)) : ""
-  }
-
-  function scopeGlyph(kind) { return Model.scopeGlyph(kind) }
   function rowGlyph(hit) { return Model.rowGlyph(hit) }
-  function displayPath(path) { return Model.displayPath(path, root.homeDir) }
+  function shortPath(path) { return Model.shortPath(path, homeDir) }
+  function formatChars(count) { return i18n.tn("preview.chars", count).arg(Commons.I18n.formatNumber(count)) }
 
-  function formatAge(ts, longForm) {
-    const d = ts > 0 ? Math.floor(Date.now() / 1000) - ts : -1
-    if (d < 0) return ""
-    const suf = longForm ? "Long" : ""
-    if (d < 60) return i18n.t("age.now" + suf)
-    if (d < 3600) return i18n.t("age.minutes" + suf).arg(Commons.I18n.formatNumber(Math.floor(d / 60)))
-    if (d < 86400) return i18n.t("age.hours" + suf).arg(Commons.I18n.formatNumber(Math.floor(d / 3600)))
-    if (d < 2592000) return i18n.t("age.days" + suf).arg(Commons.I18n.formatNumber(Math.floor(d / 86400)))
-    return i18n.t("age.months" + suf).arg(Commons.I18n.formatNumber(Math.floor(d / 2592000)))
+  function formatAge(ts, suffix) {
+    const age = Math.floor(Date.now() / 1000) - ts
+    if (ts <= 0 || age < 0) return ""
+    if (age < 60) return i18n.t("age.now" + suffix)
+    const [unit, seconds] = age < 3600 ? ["minutes", 60] : age < 86400 ? ["hours", 3600]
+      : age < 2592000 ? ["days", 86400] : ["months", 2592000]
+    return i18n.t("age." + unit + suffix).arg(Commons.I18n.formatNumber(Math.floor(age / seconds)))
   }
 
-  function buildRows(hits) {
-    return Model.buildDisplayRows({
-      activeKind: root.activeKind,
-      filterText: root.filterText,
-      rawHits: hits,
-      liveItems: root.liveItems,
-      liveBySession: root.liveBySession,
-      agentById: root.agentById,
-      liveActive: i18n.t("live.active"),
-      sourceLink: i18n.t("source.link"),
-      sectionTop: i18n.t("section.top"),
-      sectionLive: i18n.t("section.live"),
-      sectionRecentAgents: i18n.t("section.recentAgents"),
-      sectionAgents: i18n.t("section.agents"),
-      sectionFiles: i18n.t("section.files"),
-      sectionFolders: i18n.t("section.folders"),
-      sectionClip: i18n.t("section.clip"),
-      sourceName: function(k) { return root.sourceDisplayName(k) },
-      formatChars: function(len) { return i18n.tn("preview.chars", len).arg(Commons.I18n.formatNumber(len)) }
-    })
+  function previewTitle(hit) {
+    if (!hit) return ""
+    if (hit.liveOnly || hit.kind === "file") return hit.title
+    if (hit.kind === "clip") return Model.isUrl(hit) ? Model.urlHost(hit.snippet) : i18n.t("scope.clip")
+    return [nameOf(hit.kind), Model.basename(hit.cwd)].filter(Boolean).join(" · ")
   }
 
-  function buildActionMenuItems(hit, _stringsRevision) {
+  function previewMeta(hit) {
+    if (!hit) return ""
+    if (hit.liveOnly) return hit.subtitle
+    if (hit.kind === "file") return shortPath(hit.path)
+    const detail = hit.kind === "clip" ? formatChars(Model.clipLength(hit)) : shortPath(hit.cwd)
+    return [detail, formatAge(hit.ts_sec, "Long")].filter(Boolean).join(" · ")
+  }
+
+  // ---- Actions ------------------------------------------------------------
+
+  function primaryAction(hit) {
+    if (hit?.liveStatus) return { glyph: "󰏌", label: i18n.t(hit.liveStatus === "waiting" ? "action.respond" : "action.jump") }
+    if (hit?.proto === "dir") return { glyph: "󰆍", label: i18n.t("action.terminalShort") }
+    if (hit?.proto === "clip" && !Model.isUrl(hit)) return { glyph: "󰆏", label: i18n.t("action.copy") }
+    const name = Model.isUrl(hit) ? "openLink" : Model.isAgent(hit?.proto) ? "resume" : "open"
+    return { glyph: "󰏌", label: i18n.t("action." + name) }
+  }
+
+  function actionsFor(hit) {
+    const isPath = hit?.kind === "file"
     const items = []
+    const add = (id, glyph, label, shortcut) => items.push({ id: id, glyph: glyph, label: label, shortcut: shortcut })
     if (hit) {
-      const info = Model.targetOf(hit)
-      items.push({
-        id: "activate",
-        icon: primaryActionIcon(hit),
-        label: primaryActionLabel(hit),
-        shortcut: "↵",
-        dividerBefore: false
-      })
-      if (!(info.proto === "clip" && !Model.isUrlText(hit.snippet)) && !hit.liveOnly) {
-        const copyLabel = (info.proto === "file" || info.proto === "dir")
-          ? i18n.t("action.copyPath")
-          : Model.isSpecificAgentKind(info.proto)
-            ? i18n.t("action.copyMessage")
-            : i18n.t("action.copy")
-        items.push({
-          id: "copy",
-          icon: "󰆏",
-          label: copyLabel,
-          shortcut: "⇧↵",
-          dividerBefore: false
-        })
-      }
-      if (Boolean(info.cwd) && info.proto !== "dir" && (!hit.liveMachine || hit.liveMachine === "local")) {
-        items.push({
-          id: "terminal",
-          icon: "󰆍",
-          label: i18n.t("action.terminal"),
-          shortcut: "⌃O",
-          dividerBefore: false
-        })
-      }
-      if (info.proto === "dir" || info.proto === "file") {
-        items.push({
-          id: "files",
-          icon: "󰉋",
-          label: i18n.t("action.files"),
-          shortcut: "⌃F",
-          dividerBefore: false
-        })
-      }
+      const primary = primaryAction(hit)
+      add("activate", primary.glyph, primary.label, "↵")
+      if (!hit.liveOnly && (hit.proto !== "clip" || Model.isUrl(hit)))
+        add("copy", "󰆏", i18n.t(isPath ? "action.copyPath" : hit.proto === "clip" ? "action.copy" : "action.copyMessage"), "⇧↵")
+      if (hit.cwd && hit.proto !== "dir" && (hit.liveMachine || "local") === "local")
+        add("terminal", "󰆍", i18n.t("action.terminal"), "⌃O")
+      if (isPath) add("files", "󰉋", i18n.t("action.files"), "⌃F")
     }
-    items.push({
-      id: "reindex",
-      icon: "󰑓",
-      label: i18n.t("action.reindex"),
-      shortcut: "⌃R",
-      dividerBefore: items.length > 0
-    })
-    items.push({
-      id: "fullReindex",
-      icon: "󰑓",
-      label: i18n.t("action.fullReindex"),
-      shortcut: "⌃⇧R",
-      dividerBefore: false
-    })
+    add("reindex", "󰑓", i18n.t("action.reindex"), "⌃R")
+    items[items.length - 1].startsGroup = items.length > 1
+    add("fullReindex", "󰑓", i18n.t("action.fullReindex"), "⌃⇧R")
     return items
   }
 
-  function dismissPopovers() {
-    root.scopeMenuOpen = false
-    root.actionsMenuOpen = false
-  }
-
-  function toggleScopeMenu() {
-    const next = !root.scopeMenuOpen
-    root.actionsMenuOpen = false
-    root.scopeMenuOpen = next
-    if (next) {
-      root.popoverScopeKind = findScopeIndex(root.activeKind) >= 0
-        ? root.activeKind
-        : (root.scopeMenuItems.length > 0 ? String(root.scopeMenuItems[0].kind) : "all")
-    }
-  }
-
-  function toggleActionsMenu() {
-    const next = !root.actionsMenuOpen
-    root.scopeMenuOpen = false
-    root.actionsMenuOpen = next
-    if (next) {
-      const items = root.actionMenuItems
-      root.popoverActionId = items.length > 0 ? String(items[0].id) : "reindex"
-    }
-  }
-
-  function selectScopeByKind(kind) {
-    root.scopeMenuOpen = false
-    if (!kind || findScopeIndex(kind) < 0) return
-    root.setKind(kind)
-  }
-
-  function executeActionById(act) {
-    root.actionsMenuOpen = false
-    if (!act) return
-    if (act === "activate") root.activateHit(root.currentHit)
-    else if (act === "copy") root.copyHit(root.currentHit)
-    else if (act === "terminal") root.openTerminalIn(root.currentHit)
-    else if (act === "files") root.openFilesIn(root.currentHit)
-    else if (act === "reindex") { root.refreshLive(); root.triggerReindex(false, false) }
-    else if (act === "fullReindex") { root.refreshLive(); root.triggerReindex(true, false) }
-  }
-
-  function previewPrimaryTitle(hit) {
-    if (!hit) return ""
-    const info = Model.targetOf(hit)
-    if (hit.liveOnly) return String(hit.displayTitle || hit.title || "")
-    if (info.proto === "file" || info.proto === "dir") return String(hit.title || "").replace(/\/+$/, "")
-    if (Model.isSpecificAgentKind(hit.kind)) {
-      const source = sourceDisplayName(hit.kind)
-      const repo = Model.workspaceBasename(info.cwd)
-      return repo ? (source + " · " + repo) : source
-    }
-    if (hit.kind === "clip") {
-      if (Model.isUrlText(hit.snippet)) return Model.urlHost(hit.snippet) || i18n.t("source.link")
-      return i18n.t("source.clip")
-    }
-    return String(hit.title || "")
-  }
-
-  function previewSecondaryMeta(hit) {
-    if (!hit) return ""
-    const info = Model.targetOf(hit)
-    if (hit.liveOnly) return String(hit.displaySubtitle || hit.subtitle || "")
-    const age = formatAge(Number(hit.ts_sec || 0), true)
-    if (info.proto === "file" || info.proto === "dir") return displayPath(info.path)
-    if (Model.isSpecificAgentKind(hit.kind)) {
-      const path = info.cwd ? displayPath(info.cwd) : ""
-      return path && age ? (path + " · " + age) : (path || age)
-    }
-    if (hit.kind === "clip") {
-      const len = Model.clipByteLength(hit)
-      const chars = i18n.tn("preview.chars", len).arg(Commons.I18n.formatNumber(len))
-      return age ? (chars + " · " + age) : chars
-    }
-    return ""
-  }
-
-  function primaryActionLabel(hit) {
-    if (!hit) return i18n.t("action.open")
-    if (hit.liveStatus === "waiting") return i18n.t("action.respond")
-    if (hit.liveStatus) return i18n.t("action.jump")
-    const info = Model.targetOf(hit)
-    if (Model.isSpecificAgentKind(info.proto)) return i18n.t("action.resume")
-    if (info.proto === "dir") return i18n.t("action.terminalShort")
-    if (info.proto === "clip") return Model.isUrlText(hit.snippet) ? i18n.t("action.openLink") : i18n.t("action.copy")
-    return i18n.t("action.open")
-  }
-
-  function primaryActionIcon(hit) {
-    if (!hit) return "󰏌"
-    if (hit.liveStatus) return "󰏌"
-    const info = Model.targetOf(hit)
-    if (info.proto === "dir") return "󰆍"
-    if (info.proto === "clip" && !Model.isUrlText(hit.snippet)) return "󰆏"
-    return "󰏌"
-  }
-
-  function scheduleFilePreview() {
-    previewDebounce.stop()
-    paneReadDebounce.stop()
-    if (filePreviewProc.running) filePreviewProc.running = false
-
-    // Derive target/kind directly from `hit` so onCurrentHitChanged never reads stale sibling bindings.
-    const hit = root.currentHit
-    const info = Model.targetOf(hit)
-    const termKey = hit
-      ? (hit.livePaneId
-        ? ("herdr:" + hit.livePaneId)
-        : (hit.liveSource === "hc" && hit.liveTargetId ? ("hc:" + hit.liveTargetId) : ""))
-      : ""
-    if (hit && termKey) {
-      root.previewLoadedPath = ""
-      root.previewFileText = ""
-      root.previewFileStatus = ""
-      root.previewFileTruncated = false
-      if (root.livePaneLoadedId === termKey && root.livePaneText.length > 0 && !root.livePaneLoading) {
-        return
-      }
-      root.paneReadGen += 1
-      root.livePaneLoadedId = termKey
-      root.livePaneText = ""
-      root.livePaneLoading = true
-      paneReadDebounce.restart()
+  function run(action) {
+    menu = ""
+    if (action === "reindex" || action === "fullReindex") {
+      refreshLive()
+      reindex(action === "fullReindex", true)
       return
     }
-    root.paneReadGen += 1
-    root.livePaneLoadedId = ""
-    root.livePaneText = ""
-    root.livePaneLoading = false
-
-    const isFile = Boolean(hit && info.proto === "file" && !Model.isImagePath(info.path))
-    if (!isFile) {
-      root.previewLoadedPath = ""
-      root.previewFileText = ""
-      root.previewFileStatus = ""
-      root.previewFileTruncated = false
-      return
-    }
-
-    const path = info.path
-    if (!path) {
-      root.previewLoadedPath = ""
-      root.previewFileText = ""
-      root.previewFileStatus = "unreadable"
-      root.previewFileTruncated = false
-      return
-    }
-    if (Model.isBinaryPath(path)) {
-      root.previewLoadedPath = path
-      root.previewFileText = ""
-      root.previewFileStatus = "binary"
-      root.previewFileTruncated = false
-      return
-    }
-    if (path === root.previewLoadedPath && root.previewFileStatus === "ready") return
-
-    root.previewLoadedPath = path
-    root.previewFileText = ""
-    root.previewFileStatus = "loading"
-    root.previewFileTruncated = false
-    previewDebounce.restart()
+    const hit = currentHit
+    if (!hit || (action === "files" && hit.kind !== "file")) return
+    close()
+    const jump = action === "activate" && hit.liveAction && hit.liveTargetId
+    Util.execArgv([openBin, jump ? hit.liveAction : action, hit.proto, jump ? hit.liveTargetId : hit.session_id,
+      hit.cwd, hit.path, hit.snippet])
   }
 
-  onCurrentHitChanged: scheduleFilePreview()
-
-  function revealSelection() {
-    const view = card.listView
-    const count = root.displayRows.length
-    if (count === 0 || root.selectedIndex < 0) return
-    if (root.selectedIndex === 0) {
-      view.contentY = view.originY
-      return
-    }
-    view.positionViewAtIndex(root.selectedIndex, ListView.Contain)
-    const row = root.displayRows[root.selectedIndex]
-    const prev = root.displayRows[root.selectedIndex - 1]
-    if (row && prev && row.section && row.section !== prev.section) {
-      const headerLead = Math.max(Style.space(32), Style.font.bodySmall + Style.space(20))
-      const minY = view.originY
-      if (view.contentY > minY) {
-        view.contentY = Math.max(minY, view.contentY - headerLead)
-      }
-    }
+  function toggleMenu(name) {
+    menu = menu === name ? "" : name
+    if (menu) menuItemId = menuItems.some(i => i.id === activeKind) ? activeKind : menuItems[0].id
   }
 
-  function restoreSelectionByTarget(targetKey) {
-    if (!targetKey || root.displayRows.length === 0) {
-      root.selectedIndex = root.displayRows.length > 0 ? 0 : -1
-      root.cursorActive = root.displayRows.length > 0
-      revealSelection()
-      return
-    }
-    for (let i = 0; i < root.displayRows.length; i++) {
-      if (root.displayRows[i].target === targetKey) {
-        root.selectedIndex = i
-        root.cursorActive = true
-        revealSelection()
-        return
-      }
-    }
-    root.selectedIndex = 0
-    root.cursorActive = true
+  function moveMenu(delta) {
+    const count = menuItems.length
+    menuItemId = menuItems[(menuItems.findIndex(i => i.id === menuItemId) + delta + count) % count].id
+  }
+
+  function chooseMenuItem(id) {
+    if (menu === "scopes") setKind(id)
+    else run(id)
+  }
+
+  // ---- Rows and selection -------------------------------------------------
+
+  // Rebuilds the list, keeping the row with this target selected, or else the first.
+  function showRows(target) {
+    displayRows = Model.buildRows({
+      activeKind: activeKind, filterText: filterText, hits: hits, liveItems: liveItems,
+      agentById: agentById, nameOf: nameOf, formatChars: formatChars, t: key => i18n.t(key)
+    })
+    const kept = target ? displayRows.findIndex(row => row.target === target) : 0
+    selectedIndex = displayRows.length ? Math.max(0, kept) : -1
     revealSelection()
   }
 
-  function refreshLive() {
-    if (liveProc.running) {
-      root.liveRefreshQueued = true
+  function revealSelection() {
+    const view = card.listView
+    if (selectedIndex <= 0) {
+      view.contentY = view.originY
       return
     }
-    root.liveRefreshQueued = false
-    liveProc.running = true
+    view.positionViewAtIndex(selectedIndex, ListView.Contain)
+    // Bring a group's header into view along with its first row.
+    if (displayRows[selectedIndex].section !== displayRows[selectedIndex - 1].section) {
+      const header = Math.max(Style.space(32), Style.font.bodySmall + Style.space(20))
+      view.contentY = Math.max(view.originY, view.contentY - header)
+    }
+  }
+
+  function select(index) {
+    userMovedSelection = true
+    selectedIndex = Math.max(0, Math.min(index, displayRows.length - 1))
+  }
+
+  function moveSelection(index) {
+    if (!displayRows.length) return
+    card.pointerMoveGate.reset()
+    select(index)
+    revealSelection()
+  }
+
+  function stepSelection(delta) {
+    const count = displayRows.length
+    moveSelection((selectedIndex + delta + count) % count)
+  }
+
+  // ---- Searching ----------------------------------------------------------
+
+  function search(kind, text) {
+    menu = ""
+    activeKind = kind
+    filterText = text
+    if (card.searchInput.text !== text) card.searchInput.text = text
+    pendingAction = ""
+    userMovedSelection = false
+    card.pointerMoveGate.reset()
+    sendQuery()
+  }
+
+  function setFilter(text) {
+    const scoped = activeKind === "all" ? Model.matchInlinePrefix(text, agents) : null
+    if (scoped) search(scoped.kind, scoped.rest)
+    else if (text !== filterText) search(activeKind, text)
+  }
+
+  function setKind(kind) {
+    menu = ""
+    if (kind !== activeKind) search(kind, filterText)
+  }
+
+  function acceptTabSuggestion() {
+    if (tabSuggestion) search(tabSuggestion, "")
+    else setKind(nextScope)
   }
 
   function sendQuery() {
-    if (!root.opened) return
-    if (root.activeKind === "live") {
-      root.hasLoaded = root.liveReady
-      root.serverError = false
-      const rows = buildRows(root.rawHits)
-      root.displayRows = rows
-      root.selectedIndex = rows.length > 0 ? 0 : -1
-      root.cursorActive = rows.length > 0
-      card.pointerMoveGate.reset()
-      revealSelection()
-      scheduleFilePreview()
-      return
+    if (!opened) return
+    if (activeKind === "live") {
+      hasLoaded = liveReady
+      serverError = false
+      showRows()
+    } else if (!serverProc.running) {
+      serverError = false
+      serverProc.running = true   // onStarted sends the query
+    } else {
+      inFlightQuery = filterText.replace(/[\r\n\t]+/g, " ").trim()
+      pendingQueries += 1
+      serverProc.write(activeKind + "\t40\t" + inFlightQuery + "\n")
     }
-    if (!serverProc.running) {
-      root.serverError = false
-      serverProc.running = true
-      return
-    }
-    const cleanQ = root.filterText.replace(/[\r\n\t]+/g, " ").trim()
-    root.inFlightQuery = cleanQ
-    root.pendingQueries += 1
-    serverProc.write(root.activeKind + "\t40\t" + cleanQ + "\n")
   }
 
   function retryServer() {
-    root.serverError = false
-    root.hasLoaded = false
-    root.pendingQueries = 0
-    root.staleResponses = 0
-    if (serverProc.running) serverProc.running = false
+    hasLoaded = false
+    serverError = false
+    serverProc.running = false
     serverProc.running = true
   }
 
   function handleResponse(line) {
-    if (!line) return
-    try {
-      const data = JSON.parse(line)
-      if (!data || typeof data !== "object") {
-        if (root.staleResponses > 0) { root.staleResponses -= 1; return }
-        if (root.pendingQueries > 0) root.pendingQueries -= 1
-        root.pendingActivateAction = ""
-        if (root.opened && !root.hasLoaded) root.serverError = true
-        return
-      }
-      if (data.reloaded) {
-        root.indexing = false
-        root.silentRefresh = false
-        root.awaitingReload = false
-        if (root.opened && root.activeKind !== "live") root.sendQuery()
-        return
-      }
-      // Drop any responses belonging to a previous open() session before touching live state.
-      if (root.staleResponses > 0) {
-        root.staleResponses -= 1
-        return
-      }
-      if (root.pendingQueries > 0) root.pendingQueries -= 1
-      if (!root.opened || root.activeKind === "live") return
-      if (root.pendingQueries > 0) return
-      if (String(data.query || "").trim() !== root.inFlightQuery) return
+    let data = null
+    try { data = JSON.parse(line) } catch (err) { console.warn("shawn.recall: malformed response:", err) }
+    if (data?.reloaded) {
+      endReindex()
+      if (activeKind !== "live") sendQuery()
+      return
+    }
+    if (staleResponses > 0) {
+      staleResponses -= 1
+      return
+    }
+    pendingQueries = Math.max(0, pendingQueries - 1)
+    if (!data) {
+      pendingAction = ""
+      serverError = !hasLoaded
+      return
+    }
+    // Only the answer to the latest query counts.
+    if (!opened || activeKind === "live" || pendingQueries > 0 || data.query.trim() !== inFlightQuery) return
 
-      root.hasLoaded = true
-      root.serverError = false
-      root.lastTotalDocs = Number(data.total_docs) || 0
-      const list = Array.isArray(data.hits) ? data.hits : []
-      root.rawHits = list
-      const rows = buildRows(list)
-      root.displayRows = rows
-      if (root.restoreTarget) {
-        const key = root.restoreTarget
-        root.restoreTarget = ""
-        restoreSelectionByTarget(key)
-      } else {
-        root.selectedIndex = rows.length > 0 ? 0 : -1
-        root.cursorActive = rows.length > 0
-        card.pointerMoveGate.reset()
-        revealSelection()
+    hasLoaded = true
+    serverError = false
+    totalDocs = data.total_docs
+    hits = data.hits
+    if (!restoreTarget) card.pointerMoveGate.reset()
+    showRows(restoreTarget)
+    restoreTarget = ""
+    if (pendingAction) run(pendingAction)
+    pendingAction = ""
+  }
+
+  function reindex(full, visible) {
+    if (reindexProc.running || awaitingReload) return
+    indexing = visible
+    reindexProc.command = [recallBin, "index", "--json"].concat(full ? ["--full"] : [])
+    reindexProc.running = true
+  }
+
+  function endReindex() {
+    indexing = false
+    awaitingReload = false
+  }
+
+  function refreshLive() {
+    liveRefreshQueued = liveProc.running
+    liveProc.running = true
+  }
+
+  function showLive(data) {
+    const first = !liveReady && !userMovedSelection
+    liveReady = true
+    if (data) {
+      liveItems = data.items
+      if (data.agents.length) agents = data.agents
+    }
+    if (activeKind === "live") hasLoaded = true
+    // Until the user moves, stay on row 0 even as live rows arrive above the first results.
+    if (opened) showRows(first ? "" : currentHit?.target)
+  }
+
+  // ---- Preview ------------------------------------------------------------
+
+  function loadPreview() {
+    const hit = currentHit
+    let key = ""
+    let command = []
+    if (hit?.livePaneId) {
+      key = "herdr:" + hit.livePaneId
+      command = [liveBin, "--read-pane", hit.livePaneId]
+    } else if (hit?.liveSource === "hc" && hit.liveTargetId) {
+      key = "hc:" + hit.liveTargetId
+      command = [liveBin, "--read-hc", hit.liveTargetId]
+    } else if (hit?.proto === "file" && !Model.isImage(hit)) {
+      key = hit.path
+      command = ["head", "-c", "8193", "--", hit.path]
+    }
+    if (key === previewKey) return
+    previewProc.running = false
+    previewKey = key
+    previewCommand = command
+    previewText = ""
+    previewTruncated = false
+    const isBinary = command[0] === "head" && Model.isBinaryPath(key)
+    previewStatus = isBinary ? "binary" : key ? "loading" : ""
+    if (previewStatus === "loading") previewDelay.restart()
+    else previewDelay.stop()
+  }
+
+  function showPreview(output, failed) {
+    if (previewCommand[0] === liveBin) {
+      previewText = output.trim()
+      previewStatus = previewText ? "ready" : ""   // falls back to the snippet
+      return
+    }
+    // One byte over the limit was requested, to tell whether there is more.
+    let bytes = output.length * 2
+    try { bytes = unescape(encodeURIComponent(output)).length } catch (e) {}
+    previewTruncated = bytes > 8192
+    previewText = (previewTruncated ? output.slice(0, -1) : output).replace(/\r\n/g, "\n")
+    previewStatus = failed ? "unreadable" : output.includes("\0") ? "binary" : output ? "ready" : "empty"
+  }
+
+  Timer {
+    id: previewDelay
+    interval: 40
+    onTriggered: {
+      if (previewProc.running) {   // the previous one is still being stopped
+        restart()
+        return
       }
-      scheduleFilePreview()
-      if (root.pendingActivateAction && root.pendingQueries === 0) {
-        const act = root.pendingActivateAction
-        root.pendingActivateAction = ""
-        if (root.currentHit) root.dispatchOpen(act, root.currentHit)
-      }
-    } catch (err) {
-      console.warn("shawn.recall: malformed response:", err)
-      if (root.staleResponses > 0) { root.staleResponses -= 1; return }
-      if (root.pendingQueries > 0) root.pendingQueries -= 1
-      root.pendingActivateAction = ""
-      if (root.opened && !root.hasLoaded) root.serverError = true
+      previewProc.key = root.previewKey
+      previewProc.command = root.previewCommand
+      previewProc.running = true
     }
   }
 
+  Process {
+    id: previewProc
+    property string key: ""
+    stdout: StdioCollector { waitForEnd: true; id: previewOutput }
+    onExited: function(code) { if (key === root.previewKey) root.showPreview(previewOutput.text, code !== 0) }
+  }
+
+  // ---- Lifecycle ----------------------------------------------------------
+
   function open(payloadJson) {
-    let initialKind = "all"
-    try {
-      const parsed = JSON.parse(payloadJson || "{}")
-      if (parsed && typeof parsed.kind === "string" && parsed.kind.length > 0) initialKind = parsed.kind
-    } catch (e) {}
+    let kind = "all"
+    try { kind = JSON.parse(payloadJson || "{}").kind || "all" } catch (e) {}
 
-    root.opened = true
-    root.filterText = ""
-    root.activeKind = initialKind
-    root.selectedIndex = -1
-    root.cursorActive = false
-    root.userMovedSelection = false
-    root.scopeMenuOpen = false
-    root.actionsMenuOpen = false
-    root.popoverScopeKind = initialKind
-    root.popoverActionId = "activate"
-    root.hasLoaded = false
-    root.serverError = false
-    root.inFlightQuery = ""
-    root.pendingActivateAction = ""
-    root.restoreTarget = ""
-    root.rawHits = []
-    root.displayRows = []
-    root.liveReady = false
-    root.liveItems = []
-    root.liveBySession = ({})
-    root.liveCounts = ({ waiting: 0, running: 0, done: 0, live: 0, total: 0 })
-    root.paneReadGen += 1
-    root.livePaneLoadedId = ""
-    root.livePaneText = ""
-    root.livePaneLoading = false
-    card.pointerMoveGate.reset()
-
-    const alreadyRunning = serverProc.running
-    if (!alreadyRunning) serverProc.running = true
-    root.refreshLive()
+    hits = []
+    displayRows = []
+    selectedIndex = -1
+    liveItems = []
+    liveReady = false
+    hasLoaded = false
+    serverError = false
+    restoreTarget = ""
+    refreshLive()
+    opened = true
+    search(kind, "")
 
     Qt.callLater(function() {
       if (!root.opened) return
       card.searchInput.forceActiveFocus()
-      // Avoid cold-start double query: if serverProc just started, onStarted triggers sendQuery().
-      if (alreadyRunning || root.activeKind === "live") {
-        root.sendQuery()
-      }
-      const now = Date.now()
-      if (!root.indexing && !reindexProc.running && (now - root.lastAutoReindexMs) > 30000) {
-        root.lastAutoReindexMs = now
-        root.triggerReindex(false, true)
+      if (Date.now() - root.lastAutoReindexMs > 30000) {
+        root.lastAutoReindexMs = Date.now()
+        root.reindex(false, false)
       }
     })
   }
 
   function close() {
-    previewDebounce.stop()
-    paneReadDebounce.stop()
-    if (filePreviewProc.running) filePreviewProc.running = false
-    if (paneReadProc.running) paneReadProc.running = false
-    root.paneReadGen += 1
-    root.livePaneLoading = false
-    root.dismissPopovers()
-    root.staleResponses += root.pendingQueries
-    root.pendingQueries = 0
-    root.pendingActivateAction = ""
-    root.opened = false
+    opened = false
+    menu = ""
+    previewDelay.stop()
+    previewProc.key = ""
+    previewProc.running = false
+    staleResponses += pendingQueries
+    pendingQueries = 0
+    pendingAction = ""
   }
 
   function toggle() {
-    if (root.opened) root.close()
-    else root.open("{}")
+    if (opened) close()
+    else open("{}")
   }
 
-  function setFilter(next) {
-    if (root.activeKind === "all") {
-      const m = Model.matchInlinePrefix(next, root.agentRegistry)
-      if (m) {
-        root.dismissPopovers()
-        root.activeKind = m.kind
-        root.filterText = m.rest
-        if (card.searchInput.text !== m.rest) card.searchInput.text = m.rest
-        root.pendingActivateAction = ""
-        root.userMovedSelection = false
-        card.pointerMoveGate.reset()
-        root.sendQuery()
-        return
-      }
-    }
-    if (root.filterText === next) return
-    root.dismissPopovers()
-    root.filterText = next
-    root.pendingActivateAction = ""
-    root.userMovedSelection = false
-    card.pointerMoveGate.reset()
-    root.sendQuery()
-  }
-
-  function setKind(nextKind) {
-    root.dismissPopovers()
-    if (root.activeKind === nextKind) return
-    root.activeKind = nextKind
-    root.pendingActivateAction = ""
-    root.userMovedSelection = false
-    card.pointerMoveGate.reset()
-    root.sendQuery()
-  }
-
-  function cycleScope(delta) {
-    const scopes = primaryScopesList()
-    const idx = scopes.indexOf(root.activeKind)
-    const base = idx >= 0 ? idx : 0
-    const next = (base + delta + scopes.length) % scopes.length
-    root.setKind(scopes[next])
-  }
-
-  function moveSelection(delta) {
-    const count = root.displayRows.length
-    if (count === 0) return
-    card.pointerMoveGate.reset()
-    root.cursorActive = true
-    root.userMovedSelection = true
-    if (delta === -1 && root.selectedIndex <= 0) root.selectedIndex = count - 1
-    else if (delta === 1 && root.selectedIndex >= count - 1) root.selectedIndex = 0
-    else root.selectedIndex = Math.max(0, Math.min(count - 1, root.selectedIndex + delta))
-    revealSelection()
-  }
-
-  function selectAbsolute(index) {
-    const count = root.displayRows.length
-    if (count === 0) return
-    card.pointerMoveGate.reset()
-    root.cursorActive = true
-    root.userMovedSelection = true
-    root.selectedIndex = Math.max(0, Math.min(index, count - 1))
-    revealSelection()
-  }
-
-  function selectFromPointer(index, item, mouse) {
-    if (root.scopeMenuOpen || root.actionsMenuOpen) return
-    if (!card.pointerMoveGate.moved(item, mouse)) return
-    root.cursorActive = true
-    root.userMovedSelection = true
-    root.selectedIndex = index
-  }
-
-  function selectFromClick(index) {
-    root.cursorActive = true
-    root.userMovedSelection = true
-    root.selectedIndex = index
-  }
-
-  function scrollPreview(deltaPx) {
-    const flick = card.previewFlickable
-    const maxY = Math.max(0, flick.contentHeight - flick.height)
-    flick.contentY = Math.max(0, Math.min(maxY, flick.contentY + deltaPx))
-  }
-
-  function movePopover(delta) {
-    if (root.scopeMenuOpen) {
-      const list = root.scopeMenuItems
-      if (list.length === 0) return
-      const cur = findScopeIndex(root.popoverScopeKind)
-      const base = cur >= 0 ? cur : 0
-      const next = (base + delta + list.length) % list.length
-      root.popoverScopeKind = String(list[next].kind)
-    } else if (root.actionsMenuOpen) {
-      const list = root.actionMenuItems
-      if (list.length === 0) return
-      const cur = findActionIndex(root.popoverActionId)
-      const base = cur >= 0 ? cur : 0
-      const next = (base + delta + list.length) % list.length
-      root.popoverActionId = String(list[next].id)
-    }
-  }
+  // ---- Keyboard -----------------------------------------------------------
 
   function handleKey(event) {
-    // Always yield to active IME preedit composition before intercepting navigation or popovers.
-    const composing = card.searchInput.preeditText && card.searchInput.preeditText.length > 0
-    if (composing && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
-        || event.key === Qt.Key_Escape || event.key === Qt.Key_Backspace
-        || event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab
-        || event.key === Qt.Key_Up || event.key === Qt.Key_Down
-        || event.key === Qt.Key_Left || event.key === Qt.Key_Right
-        || event.key === Qt.Key_Home || event.key === Qt.Key_End
-        || event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown)) {
+    const key = event.key
+    const mods = event.modifiers & ~Qt.KeypadModifier
+    const isEnter = key === Qt.Key_Return || key === Qt.Key_Enter
+    // An input method that is composing owns the keys that edit, move or confirm.
+    if (card.searchInput.preeditText && (isEnter || [Qt.Key_Escape, Qt.Key_Backspace, Qt.Key_Tab, Qt.Key_Backtab,
+        Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_End, Qt.Key_PageUp,
+        Qt.Key_PageDown].includes(key))) return false
+
+    if (handleShortcut(key, mods, isEnter)) return true
+    if (menu) {
+      if (key === Qt.Key_Escape) menu = ""
+      else if (key === Qt.Key_Up) moveMenu(-1)
+      else if (key === Qt.Key_Down) moveMenu(1)
+      else if (isEnter) chooseMenuItem(menuItemId)
+      return true
+    }
+
+    if (key === Qt.Key_Escape) {
+      if (filterText) setFilter("")
+      else if (activeKind !== "all") setKind("all")
+      else close()
+    } else if (key === Qt.Key_Backspace && !filterText && activeKind !== "all") {
+      setKind("all")
+    } else if (key === Qt.Key_Backtab || (key === Qt.Key_Tab && (mods & Qt.ShiftModifier))) {
+      const scopes = cycleScopes
+      setKind(scopes[(Math.max(0, scopes.indexOf(activeKind)) + scopes.length - 1) % scopes.length])
+    } else if (key === Qt.Key_Tab) {
+      acceptTabSuggestion()
+    } else if ((mods & Qt.AltModifier) && (key === Qt.Key_Down || key === Qt.Key_Up)) {
+      card.scrollPreview(key === Qt.Key_Down ? Style.space(120) : -Style.space(120))
+    } else if (Util.editsFilter(event, filterText)) {
+      setFilter(Util.editedFilter(event, filterText))
+    } else if (key === Qt.Key_Up) {
+      stepSelection(-1)
+    } else if (key === Qt.Key_Down) {
+      stepSelection(1)
+    } else if (key === Qt.Key_PageUp) {
+      moveSelection(selectedIndex - 6)
+    } else if (key === Qt.Key_PageDown) {
+      moveSelection(selectedIndex + 6)
+    } else if (key === Qt.Key_Home) {
+      moveSelection(0)
+    } else if (key === Qt.Key_End) {
+      moveSelection(displayRows.length - 1)
+    } else if (isEnter) {
+      activate("activate")
+    } else {
       return false
     }
-
-    const mods = event.modifiers & ~Qt.KeypadModifier
-
-    if (root.scopeMenuOpen || root.actionsMenuOpen) {
-      if (event.key === Qt.Key_Escape) { root.dismissPopovers(); return true }
-      if (mods === Qt.ControlModifier && event.key === Qt.Key_P) { root.toggleScopeMenu(); return true }
-      if (mods === Qt.ControlModifier && event.key === Qt.Key_K) { root.toggleActionsMenu(); return true }
-      if (root.scopeMenuOpen && mods === Qt.ControlModifier) {
-        if (event.key === Qt.Key_1) { root.setKind("all"); return true }
-        if (event.key === Qt.Key_2) { root.setKind("live"); return true }
-        if (event.key === Qt.Key_3) { root.setKind("agent"); return true }
-        if (event.key === Qt.Key_4) { root.setKind("file"); return true }
-        if (event.key === Qt.Key_5) { root.setKind("clip"); return true }
-      }
-      if (root.actionsMenuOpen) {
-        if (mods === Qt.ShiftModifier && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
-          root.dismissPopovers(); root.copyHit(root.currentHit); return true
-        }
-        if (mods === Qt.ControlModifier && event.key === Qt.Key_O) {
-          root.dismissPopovers(); if (root.currentHit) root.openTerminalIn(root.currentHit); return true
-        }
-        if (mods === Qt.ControlModifier && event.key === Qt.Key_F) {
-          root.dismissPopovers(); if (root.currentHit && (root.currentIsDir || root.currentIsFile)) root.openFilesIn(root.currentHit); return true
-        }
-        if (mods === (Qt.ControlModifier | Qt.ShiftModifier) && event.key === Qt.Key_R) {
-          root.dismissPopovers(); root.refreshLive(); root.triggerReindex(true, false); return true
-        }
-        if (mods === Qt.ControlModifier && event.key === Qt.Key_R) {
-          root.dismissPopovers(); root.refreshLive(); root.triggerReindex(false, false); return true
-        }
-      }
-      if (event.key === Qt.Key_Up) { root.movePopover(-1); return true }
-      if (event.key === Qt.Key_Down) { root.movePopover(1); return true }
-      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-        if (root.scopeMenuOpen) root.selectScopeByKind(root.popoverScopeKind)
-        else root.executeActionById(root.popoverActionId)
-        return true
-      }
-      return true
-    }
-
-    if (event.key === Qt.Key_Escape) {
-      if (root.filterText) root.setFilter("")
-      else if (root.activeKind !== "all") root.setKind("all")
-      else root.close()
-      return true
-    }
-    if (event.key === Qt.Key_Backspace && !root.filterText && root.activeKind !== "all") {
-      root.setKind("all")
-      return true
-    }
-    if (event.key === Qt.Key_Backtab || (event.key === Qt.Key_Tab && (mods & Qt.ShiftModifier))) {
-      root.cycleScope(-1)
-      return true
-    }
-    if (event.key === Qt.Key_Tab) {
-      if (root.acceptTabSuggestion()) return true
-      root.cycleScope(1)
-      return true
-    }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_1) { root.setKind("all"); return true }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_2) { root.setKind("live"); return true }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_3) { root.setKind("agent"); return true }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_4) { root.setKind("file"); return true }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_5) { root.setKind("clip"); return true }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_P) { root.toggleScopeMenu(); return true }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_K) { root.toggleActionsMenu(); return true }
-    if (mods === (Qt.ControlModifier | Qt.ShiftModifier) && event.key === Qt.Key_R) {
-      root.refreshLive(); root.triggerReindex(true, false); return true
-    }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_R) {
-      root.refreshLive(); root.triggerReindex(false, false); return true
-    }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_C) { root.copyHit(root.currentHit); return true }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_O) {
-      if (root.currentHit) root.openTerminalIn(root.currentHit); return true
-    }
-    if (mods === Qt.ControlModifier && event.key === Qt.Key_F) {
-      if (root.currentHit && (root.currentIsDir || root.currentIsFile || root.currentIsImage)) root.openFilesIn(root.currentHit); return true
-    }
-    if ((mods & Qt.AltModifier) && (event.key === Qt.Key_Down || event.key === Qt.Key_Up)) {
-      root.scrollPreview(event.key === Qt.Key_Down ? Style.space(120) : -Style.space(120))
-      return true
-    }
-    if (Util.editsFilter(event, root.filterText)) {
-      root.setFilter(Util.editedFilter(event, root.filterText))
-      return true
-    }
-    if (event.key === Qt.Key_Up) { root.moveSelection(-1); return true }
-    if (event.key === Qt.Key_Down) { root.moveSelection(1); return true }
-    if (event.key === Qt.Key_PageUp) { root.moveSelection(-6); return true }
-    if (event.key === Qt.Key_PageDown) { root.moveSelection(6); return true }
-    if (event.key === Qt.Key_Home) { root.selectAbsolute(0); return true }
-    if (event.key === Qt.Key_End) { root.selectAbsolute(root.displayRows.length - 1); return true }
-    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-      const action = (mods === Qt.ShiftModifier) ? "copy" : "activate"
-      if (root.pendingQueries > 0) {
-        root.pendingActivateAction = action
-        return true
-      }
-      if (root.currentHit) root.dispatchOpen(action, root.currentHit)
-      return true
-    }
-    return false
+    return true
   }
 
-  function dispatchOpen(action, hit) {
-    if (!hit) return
-    const info = Model.targetOf(hit)
-    const payload = String(hit.snippet || "")
-    root.close()
-    if (action === "activate" && hit.liveAction && hit.liveTargetId) {
-      Util.execArgv([root.openBin, hit.liveAction, info.proto, hit.liveTargetId, info.cwd, info.path, payload])
-      return
+  // Shortcuts that work the same with a menu open.
+  function handleShortcut(key, mods, isEnter) {
+    if (mods === Qt.ShiftModifier && isEnter) {
+      activate("copy")
+    } else if (mods === (Qt.ControlModifier | Qt.ShiftModifier) && key === Qt.Key_R) {
+      run("fullReindex")
+    } else if (mods !== Qt.ControlModifier) {
+      return false
+    } else if (key >= Qt.Key_1 && key <= Qt.Key_5) {
+      setKind(Model.SCOPES[key - Qt.Key_1])
+    } else if (key === Qt.Key_P) {
+      toggleMenu("scopes")
+    } else if (key === Qt.Key_K) {
+      toggleMenu("actions")
+    } else if (key === Qt.Key_R) {
+      run("reindex")
+    } else if (key === Qt.Key_C) {
+      run("copy")
+    } else if (key === Qt.Key_O) {
+      run("terminal")
+    } else if (key === Qt.Key_F) {
+      run("files")
+    } else {
+      return false
     }
-    Util.execArgv([root.openBin, action, info.proto, info.id, info.cwd, info.path, payload])
+    return true
   }
 
-  function copyHit(hit) { dispatchOpen("copy", hit) }
-  function openTerminalIn(hit) { dispatchOpen("terminal", hit) }
-  function openFilesIn(hit) { dispatchOpen("files", hit) }
-  function activateHit(hit) { dispatchOpen("activate", hit) }
-
-  function triggerReindex(full, silent) {
-    if (reindexProc.running || root.awaitingReload) return
-    root.silentRefresh = Boolean(silent)
-    if (!root.silentRefresh) root.indexing = true
-    root.awaitingReload = false
-    root.restoreTarget = root.currentHit ? root.currentHit.target : ""
-    reindexProc.command = full
-      ? [root.recallBin, "index", "--full", "--json"]
-      : [root.recallBin, "index", "--json"]
-    reindexProc.running = true
+  // Runs on the results of what was typed, waiting for them if needed.
+  function activate(action) {
+    if (pendingQueries > 0) pendingAction = action
+    else run(action)
   }
 
-  Process {
-    id: liveProc
-    command: [root.liveBin]
-    onExited: {
-      if (root.liveRefreshQueued && root.opened) {
-        root.liveRefreshQueued = false
-        liveProc.running = true
-      }
-    }
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        try {
-          const data = JSON.parse(String(text || ""))
-          const items = Array.isArray(data.items) ? data.items : []
-          const bySess = {}
-          for (let i = 0; i < items.length; i++) {
-            const sid = String(items[i].session_id || "")
-            if (sid && !bySess[sid]) bySess[sid] = items[i]
-          }
-          const wasReady = root.liveReady
-          root.liveReady = true
-          root.liveItems = items
-          root.liveBySession = bySess
-          root.liveCounts = data.counts || { waiting: 0, running: 0, done: 0, live: 0, total: items.length }
-          if (Array.isArray(data.agents) && data.agents.length > 0) {
-            root.agentRegistry = data.agents
-            root.agentById = Model.buildAgentMap(data.agents)
-          }
-          if (root.opened) {
-            const keep = root.currentHit ? root.currentHit.target : ""
-            root.displayRows = root.buildRows(root.rawHits)
-            if (root.activeKind === "live") root.hasLoaded = true
-            // Deterministic first-open selection: if user hasn't moved cursor yet, land on row 0
-            // even when Live pins arrive after the initial history response.
-            if (!wasReady && !root.userMovedSelection) {
-              root.selectedIndex = root.displayRows.length > 0 ? 0 : -1
-              root.cursorActive = root.displayRows.length > 0
-              root.revealSelection()
-            } else {
-              root.restoreSelectionByTarget(keep)
-            }
-            root.scheduleFilePreview()
-          }
-        } catch (err) {
-          root.liveReady = true
-          if (root.opened && root.activeKind === "live") root.hasLoaded = true
-          console.warn("shawn.recall: live refresh failed:", err)
-        }
-      }
-    }
-  }
-
-  Timer {
-    id: paneReadDebounce
-    interval: 35
-    repeat: false
-    onTriggered: {
-      if (!root.opened || !root.livePaneLoadedId) return
-      const key = root.livePaneLoadedId
-      const gen = root.paneReadGen
-      if (paneReadProc.running) paneReadProc.running = false
-      paneReadProc.requestedPane = key
-      paneReadProc.requestedGen = gen
-      if (key.indexOf("herdr:") === 0) {
-        paneReadProc.command = [root.liveBin, "--read-pane", key.substring(6)]
-      } else if (key.indexOf("hc:") === 0) {
-        paneReadProc.command = [root.liveBin, "--read-hc", key.substring(3)]
-      } else {
-        root.livePaneLoading = false
-        return
-      }
-      paneReadProc.running = true
-    }
-  }
-
-  Process {
-    id: paneReadProc
-    property string requestedPane: ""
-    property int requestedGen: 0
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        if (paneReadProc.requestedGen !== root.paneReadGen || paneReadProc.requestedPane !== root.livePaneLoadedId) return
-        root.livePaneText = String(text || "").trim()
-        root.livePaneLoading = false
-      }
-    }
-    onExited: {
-      if (paneReadProc.requestedGen === root.paneReadGen) {
-        root.livePaneLoading = false
-      }
-    }
-  }
-
-  Timer {
-    id: previewDebounce
-    interval: 40
-    repeat: false
-    onTriggered: {
-      if (!root.opened || !root.currentIsFile || !root.previewLoadedPath) return
-      filePreviewProc.requestedPath = root.previewLoadedPath
-      filePreviewProc.command = ["head", "-c", "8193", "--", root.previewLoadedPath]
-      filePreviewProc.running = true
-    }
-  }
-
-  Process {
-    id: filePreviewProc
-    property string requestedPath: ""
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        if (filePreviewProc.requestedPath !== root.previewLoadedPath) return
-        const raw = String(text || "")
-        if (raw.indexOf("\u0000") >= 0) {
-          root.previewFileText = ""
-          root.previewFileStatus = "binary"
-          root.previewFileTruncated = false
-          return
-        }
-        let byteLen = raw.length
-        try { byteLen = unescape(encodeURIComponent(raw)).length } catch (e) { byteLen = raw.length * 2 }
-        root.previewFileTruncated = byteLen > 8192
-        const clipped = root.previewFileTruncated ? raw.slice(0, -1) : raw
-        const normalized = clipped.replace(/\r\n/g, "\n")
-        root.previewFileText = normalized
-        root.previewFileStatus = normalized.length > 0 ? "ready" : "empty"
-      }
-    }
-    onExited: function(code) {
-      if (filePreviewProc.requestedPath !== root.previewLoadedPath) return
-      if (code !== 0 && root.previewFileStatus === "loading") {
-        root.previewFileText = ""
-        root.previewFileStatus = "unreadable"
-        root.previewFileTruncated = false
-      }
-    }
-  }
+  // ---- Processes ----------------------------------------------------------
 
   Process {
     id: serverProc
     command: [root.recallBin, "serve"]
     stdinEnabled: true
+    stdout: SplitParser { onRead: function(line) { root.handleResponse(line) } }
     onStarted: {
       root.serverError = false
-      root.staleResponses = 0
-      if (root.opened && root.activeKind !== "live") root.sendQuery()
-    }
-    onRunningChanged: {
-      if (!running && root.opened && !root.hasLoaded && root.activeKind !== "live") {
-        root.serverError = true
-      }
-    }
-    onExited: function(code) {
-      root.indexing = false
-      root.silentRefresh = false
-      root.awaitingReload = false
       root.pendingQueries = 0
       root.staleResponses = 0
-      root.pendingActivateAction = ""
-      if (root.opened && code !== 0 && root.activeKind !== "live") root.serverError = true
+      if (root.activeKind !== "live") root.sendQuery()
     }
-    stdout: SplitParser {
-      onRead: function(line) { root.handleResponse(line) }
+    onRunningChanged: {
+      if (running) return
+      root.endReindex()
+      root.pendingQueries = 0
+      root.staleResponses = 0
+      root.pendingAction = ""
+      if (!root.hasLoaded && root.activeKind !== "live") root.serverError = true
     }
   }
 
   Process {
     id: reindexProc
-    command: [root.recallBin, "index", "--json"]
-    onRunningChanged: {
-      if (!running && !root.awaitingReload) {
-        root.indexing = false
-        root.silentRefresh = false
-      }
-    }
     onExited: function(code) {
       if (code === 0 && serverProc.running) {
         root.awaitingReload = true
-        root.restoreTarget = root.currentHit ? root.currentHit.target : ""
+        root.restoreTarget = root.currentHit?.target ?? ""
         serverProc.write("RELOAD\n")
-      } else {
-        const wasSilent = root.silentRefresh
-        root.indexing = false
-        root.silentRefresh = false
-        root.awaitingReload = false
-        if (code !== 0 && !wasSilent) {
-          Util.notify("Recall", "Index refresh failed (exit " + code + ")", "low")
-        }
+      } else if (code !== 0 && root.indexing) {
+        Util.notify("Recall", "Index refresh failed (exit " + code + ")", "low")
       }
+    }
+    onRunningChanged: if (!running && !root.awaitingReload) root.endReindex()
+  }
+
+  Process {
+    id: liveProc
+    command: [root.liveBin]
+    stdout: StdioCollector { waitForEnd: true; id: liveOutput }
+    onExited: {
+      let data = null
+      try { data = JSON.parse(liveOutput.text) } catch (err) { console.warn("shawn.recall: live refresh failed:", err) }
+      root.showLive(data)
+      if (root.liveRefreshQueued && root.opened) Qt.callLater(root.refreshLive)
     }
   }
 
@@ -1139,7 +604,7 @@ Item {
 
     RecallCard {
       id: card
-      controller: root
+      app: root
       strings: i18n
       width: Math.min(Style.space(900), Math.max(Style.space(560), overlay.width - Style.gapsOut * 4))
       height: Math.min(Style.space(590), Math.max(Style.space(420), overlay.height - Style.gapsOut * 4))

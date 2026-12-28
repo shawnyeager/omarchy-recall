@@ -1,471 +1,193 @@
 .pragma library
 
-// Pure stateless data, filter, and row-building helpers for Omarchy Recall.
+// Pure data, scope and row-building helpers for Omarchy Recall.
+
+// Icon stem (plus "+light" when a light variant ships), name and extra aliases per agent. Covers
+// typed prefixes such as `opencode:` until live discovery replaces it with the installed catalog.
+const CATALOG = {
+  claude: ["claude", "Claude Code"], codex: ["codex+light", "Codex"],
+  agy: ["agy+light", "Antigravity", "t3", "antigravity"], grok: ["grok+light", "Grok", "grok-cli"],
+  cursor: ["cursor+light", "Cursor", "cursor-agent"], opencode: ["opencode+light", "OpenCode"],
+  pi: ["local", "Pi"], omp: ["local", "Oh-My-Pi", "oh-my-pi"], devin: ["devin", "Devin"],
+  copilot: ["copilot+light", "Copilot"], qwen: ["qwen", "Qwen"], kimi: ["kimi+light", "Kimi"],
+  kilo: ["local", "Kilo"], hermes: ["hermes", "Hermes"], muse: ["muse", "Muse"],
+  ori: ["openrouter+light", "OpenRouter"], dsh: ["deepseek", "DeepSeek", "deepseek"],
+  mcode: ["minimax", "MiniMax", "minimax"], crush: ["local", "Crush"], amp: ["local", "Amp"],
+  vibe: ["vibe", "Vibe"], freebuff: ["local", "Freebuff"], openclaw: ["local", "OpenClaw"],
+  grokbot: ["grokbot", "Grok Bot"]
+}
+const SHOWN_BEFORE_DISCOVERY = ["claude", "codex", "agy", "grok", "cursor"]
+
+const SCOPES = ["all", "live", "agent", "file", "clip"]
+const SCOPE_PREFIXES = ["", "live:", "agents:", "files:", "clip:"]
+const SCOPE_WORDS = {
+  live: "live", running: "live", active: "live", file: "file", files: "file", f: "file",
+  agent: "agent", agents: "agent", chat: "agent", chats: "agent", clip: "clip", clipboard: "clip", c: "clip"
+}
+const SUGGESTED_WORDS = ["live", "running", "active", "files", "agents", "chats", "clipboard"]
+const SCOPE_GLYPHS = { all: "󰍉", live: "󰚩", agent: "󰭹", file: "󰈔", clip: "󰅌" }
+
+const IMAGE = /\.(png|jpe?g|webp|gif|svg|bmp|avif|ico)$/i
+const BINARY = /\.(bin|exe|so|a|o|rlib|wasm|pdf|zip|tar|gz|xz|zst|bz2|7z|rar|mp4|mkv|mov|webm|mp3|flac|wav|ogg|m4a|ttf|otf|woff2?|db|sqlite3?|pyc|class|jar|appimage|iso|img|parquet|arrow|onnx|safetensors|gguf|lockb)$/i
+const COMMAND = /^(omarchy|git|curl|ssh|sudo|docker|kubectl|npm|pnpm|bun|cargo|blood|hyprctl|systemctl|pacman|yay|paru|rg|fd|ls|cd|cp|mv|rm|cat)[^\S\n]+[^\n]*$/i
 
 function bootstrapAgents(assetsDir) {
-  function svg(stem, hasLight) {
-    const dark = assetsDir + "/" + stem + ".svg"
-    const light = hasLight ? (assetsDir + "/" + stem + "-light.svg") : dark
-    return { dark: dark, light: light }
-  }
-  function entry(id, name, aliases, stem, hasLight, sessions) {
-    const s = svg(stem, hasLight)
+  return Object.keys(CATALOG).map(function(id) {
+    const [icon, name, ...aliases] = CATALOG[id]
+    const [stem, light] = icon.split("+")
     return {
-      id: id,
-      name: name,
-      prefix: id + ":",
-      aliases: aliases,
-      svg_dark: s.dark,
-      svg_light: s.light,
-      sessions: sessions,
-      docs: sessions,
-      live: 0,
-      installed: sessions > 0
+      id: id, name: name, prefix: id + ":", aliases: [id].concat(aliases),
+      svg_dark: assetsDir + "/" + stem + ".svg",
+      svg_light: assetsDir + "/" + stem + (light ? "-light" : "") + ".svg",
+      sessions: SHOWN_BEFORE_DISCOVERY.includes(id) ? 1 : 0, live: 0, installed: false
     }
-  }
-  // Core 5 shown immediately; full Omarchy catalog pre-registered so typed prefixes like
-  // `opencode:`, `pi:`, `devin:`, `kilo:`, `deepseek:` convert to chips before live discovery finishes.
-  return [
-    entry("claude",   "Claude Code", ["claude"],                      "claude",     false, 1),
-    entry("codex",    "Codex",       ["codex"],                       "codex",      true,  1),
-    entry("agy",      "Antigravity", ["agy", "t3", "antigravity"],    "agy",        true,  1),
-    entry("grok",     "Grok",        ["grok", "grok-cli"],            "grok",       true,  1),
-    entry("cursor",   "Cursor",      ["cursor", "cursor-agent"],      "cursor",     true,  1),
-    entry("opencode", "OpenCode",    ["opencode"],                    "opencode",   true,  0),
-    entry("pi",       "Pi",          ["pi"],                          "local",      false, 0),
-    entry("omp",      "Oh-My-Pi",    ["omp", "oh-my-pi"],             "local",      false, 0),
-    entry("devin",    "Devin",       ["devin"],                       "devin",      false, 0),
-    entry("copilot",  "Copilot",     ["copilot"],                     "copilot",    true,  0),
-    entry("qwen",     "Qwen",        ["qwen"],                        "qwen",       false, 0),
-    entry("kimi",     "Kimi",        ["kimi"],                        "kimi",       true,  0),
-    entry("kilo",     "Kilo",        ["kilo"],                        "local",      false, 0),
-    entry("hermes",   "Hermes",      ["hermes"],                      "hermes",     false, 0),
-    entry("muse",     "Muse",        ["muse"],                        "muse",       false, 0),
-    entry("ori",      "OpenRouter",  ["ori"],                         "openrouter", true,  0),
-    entry("dsh",      "DeepSeek",    ["dsh", "deepseek"],             "deepseek",   false, 0),
-    entry("mcode",    "MiniMax",     ["mcode", "minimax"],            "minimax",    false, 0),
-    entry("crush",    "Crush",       ["crush"],                       "local",      false, 0),
-    entry("amp",      "Amp",         ["amp"],                         "local",      false, 0),
-    entry("vibe",     "Vibe",        ["vibe"],                        "vibe",       false, 0),
-    entry("freebuff", "Freebuff",    ["freebuff"],                    "local",      false, 0),
-    entry("openclaw", "OpenClaw",    ["openclaw"],                    "local",      false, 0),
-    entry("grokbot",  "Grok Bot",    ["grokbot"],                     "grokbot",    false, 0)
-  ]
+  })
 }
 
-function buildAgentMap(list) {
-  const m = {}
-  if (!Array.isArray(list)) return m
-  for (let i = 0; i < list.length; i++) {
-    if (list[i] && list[i].id) m[String(list[i].id)] = list[i]
-  }
-  return m
+function agentsById(agents) {
+  return Object.assign({}, ...agents.map(a => ({ [a.id]: a })))
 }
 
-function buildScopeMenuItems(agents) {
-  // Primary scopes (Ctrl+1..5) stay contiguous at the top so Files and Clipboard
-  // are never buried below a long list of installed AI harnesses.
-  const out = [
-    { kind: "all",   prefix: "",        shortcut: "⌃1", dividerBefore: false },
-    { kind: "live",  prefix: "live:",   shortcut: "⌃2", dividerBefore: false },
-    { kind: "agent", prefix: "agents:", shortcut: "⌃3", dividerBefore: false },
-    { kind: "file",  prefix: "files:",  shortcut: "⌃4", dividerBefore: false },
-    { kind: "clip",  prefix: "clip:",   shortcut: "⌃5", dividerBefore: false }
-  ]
-  let firstHarness = true
-  if (Array.isArray(agents)) {
-    for (let i = 0; i < agents.length; i++) {
-      const a = agents[i]
-      if (!a || !a.id) continue
-      if (Number(a.sessions || 0) > 0 || Number(a.live || 0) > 0) {
-        out.push({
-          kind: String(a.id),
-          prefix: String(a.prefix || (a.id + ":")),
-          shortcut: "",
-          dividerBefore: firstHarness
-        })
-        firstHarness = false
-      }
-    }
-  }
-  return out
+function inUse(agent) { return agent.sessions > 0 || agent.live > 0 }
+
+// The five primary scopes (Ctrl+1..5) stay on top, above however many agents are installed.
+function scopeMenuItems(agents) {
+  const primary = SCOPES.map((id, i) => ({
+    id: id, glyph: SCOPE_GLYPHS[id], prefix: SCOPE_PREFIXES[i], shortcut: "⌃" + (i + 1)
+  }))
+  return primary.concat(agents.filter(inUse).map((a, i) => ({
+    id: a.id, prefix: a.prefix, startsGroup: i === 0
+  })))
 }
 
-// True ONLY for specific agent harnesses (claude, codex, agy, grok, opencode, ...),
-// NOT for the aggregate "agent" scope or built-in non-agent kinds.
-function isSpecificAgentKind(kind) {
-  const k = String(kind || "")
-  return k.length > 0
-    && k !== "all" && k !== "live" && k !== "agent"
-    && k !== "file" && k !== "clip" && k !== "dir" && k !== "hc"
+// Whether a kind is one agent (claude, codex, ...) rather than a scope or another kind of item.
+function isAgent(kind) {
+  return !!kind && !SCOPES.includes(kind) && kind !== "dir" && kind !== "hc"
 }
 
-function resolveAgentAlias(tok, agents) {
-  const t = String(tok || "").toLowerCase()
-  const list = Array.isArray(agents) ? agents : []
-  for (let i = 0; i < list.length; i++) {
-    const a = list[i]
-    if (!a || !a.id) continue
-    if (a.id === t) return String(a.id)
-    const al = a.aliases || []
-    for (let j = 0; j < al.length; j++) {
-      if (String(al[j]).toLowerCase() === t) return String(a.id)
-    }
-  }
-  return ""
-}
-
+// `files:query` or `@files query` -> { kind, rest }, or null without a known scope.
 function matchInlinePrefix(text, agents) {
-  const m = String(text || "").match(/^([a-z0-9-]+):(.*)$/i)
-  if (m) {
-    const tok = m[1].toLowerCase()
-    const rest = m[2].replace(/^\s+/, "")
-    if (tok === "live" || tok === "running" || tok === "active") return { kind: "live", rest: rest }
-    if (tok === "file" || tok === "files" || tok === "f") return { kind: "file", rest: rest }
-    if (tok === "agent" || tok === "agents" || tok === "chat" || tok === "chats") return { kind: "agent", rest: rest }
-    if (tok === "clip" || tok === "clipboard" || tok === "c") return { kind: "clip", rest: rest }
-    const aid = resolveAgentAlias(tok, agents)
-    if (aid) return { kind: aid, rest: rest }
-  }
-  const at = String(text || "").match(/^@([a-z0-9-]+)\s+(.*)$/i)
-  if (at) {
-    const tok2 = at[1].toLowerCase()
-    if (tok2 === "live") return { kind: "live", rest: at[2] }
-    if (tok2 === "agent" || tok2 === "agents") return { kind: "agent", rest: at[2] }
-    const aid2 = resolveAgentAlias(tok2, agents)
-    if (aid2) return { kind: aid2, rest: at[2] }
-  }
-  return null
+  const m = text.match(/^(?:([a-z0-9-]+):\s*|@([a-z0-9-]+)\s+)(.*)$/i)
+  if (!m) return null
+  const word = (m[1] || m[2]).toLowerCase()
+  const agent = agents.find(a => a.aliases.includes(word))
+  const kind = SCOPE_WORDS[word] || (agent && agent.id)
+  return kind ? { kind: kind, rest: m[3] } : null
 }
 
-// Inline Tab-to-scope autocomplete requires >= 3 characters so 2-character queries
-// ("pi", "t3", "cl", "co", "fi", "li") are never hijacked; 2-char prefixes still convert via `:`.
-function computeTabSuggestion(text, kind, agents) {
-  if (kind !== "all") return ""
-  const t = String(text || "").trim().toLowerCase()
-  if (t.length < 3 || /\s/.test(t) || t.indexOf(":") >= 0) return ""
-  const fixed = [
-    { kw: "live",      kind: "live"  },
-    { kw: "running",   kind: "live"  },
-    { kw: "active",    kind: "live"  },
-    { kw: "files",     kind: "file"  },
-    { kw: "agents",    kind: "agent" },
-    { kw: "chats",     kind: "agent" },
-    { kw: "clipboard", kind: "clip"  }
-  ]
-  for (let i = 0; i < fixed.length; i++) {
-    if (fixed[i].kw.indexOf(t) === 0) return fixed[i].kind
-  }
-  if (Array.isArray(agents)) {
-    for (let j = 0; j < agents.length; j++) {
-      const a = agents[j]
-      if (!a || !a.id) continue
-      if (Number(a.sessions || 0) === 0 && Number(a.live || 0) === 0 && !a.installed) continue
-      const al = a.aliases || [a.id]
-      for (let k = 0; k < al.length; k++) {
-        const kw = String(al[k]).toLowerCase()
-        if (kw.length >= 3 && kw.indexOf(t) === 0) return String(a.id)
-      }
-    }
-  }
-  return ""
+// Scope that Tab would complete to. Needs 3+ letters so that queries like "pi" are not hijacked.
+function tabSuggestion(text, kind, agents) {
+  const typed = text.trim().toLowerCase()
+  if (kind !== "all" || typed.length < 3 || /[\s:]/.test(typed)) return ""
+  const word = SUGGESTED_WORDS.find(w => w.startsWith(typed))
+  if (word) return SCOPE_WORDS[word]
+  const agent = agents.find(a => (inUse(a) || a.installed) && a.aliases.some(w => w.startsWith(typed)))
+  return agent ? agent.id : ""
 }
 
-function targetOf(hit) {
-  if (!hit) return { proto: "", id: "", cwd: "", path: "" }
-  if (hit.proto !== undefined && hit.proto !== null && String(hit.proto).length > 0) {
-    return {
-      proto: String(hit.proto || ""),
-      id: String(hit.session_id || ""),
-      cwd: String(hit.cwd || ""),
-      path: String(hit.path || "")
-    }
-  }
-  const raw = String(hit.target || "")
-  const sep = raw.indexOf("\u001f") >= 0 ? "\u001f" : "|"
-  const p = raw.split(sep)
-  return {
-    proto: p[0] || "",
-    id: p[1] || "",
-    cwd: p[2] || "",
-    path: p.slice(3).join(sep)
-  }
+function isImage(hit) { return !!hit && hit.proto === "file" && IMAGE.test(hit.path) }
+function isBinaryPath(path) { return BINARY.test(path) }
+function isUrl(hit) { return !!hit && hit.proto === "clip" && /^\s*https?:\/\/\S+\s*$/i.test(hit.snippet) }
+function isCommand(hit) { return !!hit && hit.proto === "clip" && COMMAND.test(hit.snippet.trim()) }
+
+function urlHost(url) {
+  const m = url.trim().match(/^https?:\/\/(?:www\.)?([^\/\?#]+)/i)
+  return m ? m[1] : ""
 }
 
-function isImagePath(path) {
-  return /\.(png|jpe?g|webp|gif|svg|bmp|avif|ico)$/i.test(String(path || ""))
+function shortPath(path, home) {
+  return path === home || path.startsWith(home + "/") ? "~" + path.substring(home.length) : path
 }
 
-function isBinaryPath(path) {
-  return /\.(bin|exe|so|a|o|rlib|wasm|pdf|zip|tar|gz|xz|zst|bz2|7z|rar|mp4|mkv|mov|webm|mp3|flac|wav|ogg|m4a|ttf|otf|woff2?|db|sqlite3?|pyc|class|jar|appimage|iso|img|parquet|arrow|onnx|safetensors|gguf|lockb|png|jpe?g|webp|gif|bmp|avif|ico)$/i.test(String(path || ""))
-}
+function basename(path) { return path.replace(/\/+$/, "").split("/").pop() }
 
-function isUrlText(text) {
-  return /^https?:\/\/\S+$/i.test(String(text || "").trim())
-}
-
-function looksLikeCommand(text) {
-  const s = String(text || "").trim()
-  if (!s || s.indexOf("\n") >= 0) return false
-  return /^(omarchy|git|curl|ssh|sudo|docker|kubectl|npm|pnpm|bun|cargo|blood|hyprctl|systemctl|pacman|yay|paru|rg|fd|ls|cd|cp|mv|rm|cat)\s+/i.test(s)
-}
-
-function urlHost(text) {
-  const m = String(text || "").trim().match(/^https?:\/\/([^\/\?#]+)/i)
-  return m ? m[1].replace(/^www\./i, "") : ""
-}
-
-function shortUrlLabel(text) {
-  return String(text || "").trim().replace(/^https?:\/\/(www\.)?/i, "")
-}
-
-function displayPath(path, homeDir) {
-  const p = String(path || "")
-  if (!p) return ""
-  if (homeDir && p === homeDir) return "~"
-  if (homeDir && p.indexOf(homeDir + "/") === 0) return "~" + p.substring(homeDir.length)
-  return p
-}
-
-function workspaceBasename(path) {
-  const p = String(path || "").replace(/\/+$/, "")
-  const idx = p.lastIndexOf("/")
-  return idx >= 0 ? p.substring(idx + 1) : p
-}
-
-function stripAgentPrefix(sub) {
-  return String(sub || "").replace(/^(Antigravity|Claude Code|Claude|Codex|Grok Bot|Grok|Cursor|OpenCode|Oh-My-Pi|Pi|Devin|Copilot|Qwen|Kimi|Kilo|Hermes|Muse|Ori|DeepSeek|MiniMax|Crush|Amp|Vibe|Freebuff|OpenClaw)\s*·\s*/i, "")
-}
-
-function scopeGlyph(kind) {
-  if (kind === "live") return "󰚩"
-  if (kind === "agent") return "󰭹"
-  if (kind === "file") return "󰈔"
-  if (kind === "clip") return "󰅌"
-  return "󰍉"
-}
+// A clipboard hit carries the full entry's size in `path`; its snippet may be cut short.
+function clipLength(hit) { return parseInt(hit.path, 10) || hit.snippet.length }
 
 function rowGlyph(hit) {
   if (!hit) return ""
-  if (hit.liveSource === "hc" || hit.proto === "hc" || hit.proto === "herdr") return "󰆍"
-  if (hit.kind === "clip") return isUrlText(hit.snippet) ? "󰌹" : "󰅌"
-  if (hit.kind === "file") {
-    const info = targetOf(hit)
-    if (info.proto === "dir") return "󰉋"
-    if (isImagePath(info.path)) return "󰋩"
-    return "󰈔"
-  }
-  return "󰚩"
+  if (hit.liveSource === "hc") return "󰆍"
+  if (hit.kind === "clip") return isUrl(hit) ? "󰌹" : SCOPE_GLYPHS.clip
+  if (hit.proto === "dir") return "󰉋"
+  if (hit.kind === "file") return isImage(hit) ? "󰋩" : SCOPE_GLYPHS.file
+  return SCOPE_GLYPHS.live
 }
 
-function clipByteLength(hit) {
-  const info = targetOf(hit)
-  const n = parseInt(info.path, 10)
-  return (isFinite(n) && n > 0) ? n : String(hit.snippet || "").length
-}
-
-function liveMatchesQuery(lv, queryText) {
-  const q = String(queryText || "").trim().toLowerCase()
-  if (!q) return true
-  const hay = [
-    lv.title, lv.subtitle, lv.agent, lv.source, lv.machine,
-    lv.cwd, lv.status, lv.status_label, lv.detail, lv.target_id
+function matchesQuery(live, query) {
+  const text = [
+    live.title, live.subtitle, live.agent, live.source, live.machine,
+    live.cwd, live.status, live.status_label, live.detail, live.target_id
   ].join(" ").toLowerCase()
-  const parts = q.split(/\s+/)
-  for (let i = 0; i < parts.length; i++) {
-    if (parts[i] && hay.indexOf(parts[i]) < 0) return false
-  }
-  return true
+  return query.toLowerCase().split(/\s+/).every(word => text.includes(word))
 }
 
-function liveItemToRow(lv, sectionLabel, agentById, liveActiveLabel) {
-  const rawAgent = String(lv.agent || "")
-  const kind = agentById[rawAgent] ? rawAgent : (lv.source === "hc" ? "hc" : (rawAgent || "agent"))
+// What a row shows and does when its session is live right now.
+function liveState(live) {
   return {
-    kind: kind,
-    badge: lv.status_label || liveActiveLabel,
-    proto: lv.proto || kind,
-    session_id: lv.session_id || lv.target_id || "",
-    path: lv.cwd || "",
-    title: lv.title || "",
-    subtitle: lv.subtitle || "",
-    snippet: lv.detail || "",
-    target: lv.key || ("live:" + (lv.target_id || "")),
-    cwd: lv.cwd || "",
-    ts_sec: Number(lv.ts_sec || 0),
-    score: 10000,
-    section: sectionLabel,
-    displayTitle: String(lv.title || ""),
-    displaySubtitle: String(lv.subtitle || ""),
-    liveStatus: String(lv.status || "live"),
-    liveLabel: String(lv.status_label || liveActiveLabel),
-    liveSource: String(lv.source || ""),
-    liveAction: String(lv.action || ""),
-    liveTargetId: String(lv.target_id || ""),
-    livePaneId: String(lv.pane_id || ""),
-    liveMachine: String(lv.machine || "local"),
-    liveOnly: true
+    liveStatus: live.status, liveLabel: live.status_label, liveSource: live.source, liveAction: live.action,
+    liveTargetId: live.target_id, livePaneId: live.pane_id, liveMachine: live.machine
   }
 }
 
-function enrichHit(hit, sectionLabel, ctx) {
-  const info = targetOf(hit)
-  const isDir = info.proto === "dir"
-  const isUrl = hit.kind === "clip" && isUrlText(hit.snippet)
-  let title = String(hit.title || "")
-  let subtitle = String(hit.subtitle || "")
+function liveRow(live, section, ctx) {
+  const kind = ctx.agentById[live.agent] || live.source !== "hc" ? live.agent : "hc"
+  return Object.assign({
+    kind: kind, proto: live.proto || kind, session_id: live.session_id || live.target_id,
+    cwd: live.cwd, path: live.cwd, target: live.key, ts_sec: live.ts_sec, snippet: live.detail,
+    title: live.title, subtitle: live.subtitle, section: section, liveOnly: true
+  }, liveState(live))
+}
 
-  if (isDir) {
-    title = title.replace(/\/+$/, "")
-  } else if (isUrl) {
-    title = shortUrlLabel(hit.snippet)
-    subtitle = urlHost(hit.snippet) || ctx.sourceLink
-  } else if (isSpecificAgentKind(hit.kind)) {
-    subtitle = stripAgentPrefix(subtitle)
-    const srcName = ctx.sourceName(hit.kind)
-    if (!subtitle || subtitle.toLowerCase() === srcName.toLowerCase() || subtitle.toLowerCase() === String(hit.kind).toLowerCase()) {
-      subtitle = srcName
-    }
+function hitRow(hit, section, ctx) {
+  const row = Object.assign({}, hit, { section: section })
+  if (hit.proto === "dir") {
+    row.title = hit.title.replace(/\/+$/, "")
+  } else if (isUrl(hit)) {
+    row.title = hit.snippet.trim().replace(/^https?:\/\/(www\.)?/i, "")
+    row.subtitle = urlHost(hit.snippet)
   } else if (hit.kind === "clip") {
-    subtitle = ctx.formatChars(clipByteLength(hit))
+    row.subtitle = ctx.formatChars(clipLength(hit))
+  } else if (isAgent(hit.kind)) {
+    // "Claude · ~/Work/api": the icon already says which agent it is.
+    row.subtitle = hit.subtitle.split(" · ").slice(1).join(" · ") || ctx.nameOf(hit.kind)
   }
-
-  const lv = info.id ? ctx.liveBySession[info.id] : null
-  return {
-    kind: hit.kind,
-    badge: hit.badge,
-    proto: info.proto,
-    session_id: info.id,
-    path: info.path,
-    title: hit.title,
-    subtitle: hit.subtitle,
-    snippet: hit.snippet,
-    target: hit.target,
-    cwd: info.cwd,
-    ts_sec: hit.ts_sec,
-    score: hit.score,
-    section: sectionLabel,
-    displayTitle: title,
-    displaySubtitle: subtitle,
-    liveStatus: lv ? String(lv.status || "live") : "",
-    liveLabel: lv ? String(lv.status_label || ctx.liveActive) : "",
-    liveSource: lv ? String(lv.source || "") : "",
-    liveAction: lv ? String(lv.action || "") : "",
-    liveTargetId: lv ? String(lv.target_id || "") : "",
-    livePaneId: lv ? String(lv.pane_id || "") : "",
-    liveMachine: lv ? String(lv.machine || "local") : "",
-    liveOnly: false
-  }
+  const live = ctx.liveItems.find(l => l.session_id && l.session_id === hit.session_id)
+  return live ? Object.assign(row, liveState(live)) : row
 }
 
-function buildDisplayRows(ctx) {
-  const liveItems = Array.isArray(ctx.liveItems) ? ctx.liveItems : []
-  if (ctx.activeKind === "live") {
-    const out = []
-    for (let i = 0; i < liveItems.length; i++) {
-      if (liveMatchesQuery(liveItems[i], ctx.filterText)) {
-        out.push(liveItemToRow(liveItems[i], "", ctx.agentById, ctx.liveActive))
-      }
-    }
-    return out
+function buildRows(ctx) {
+  const query = ctx.filterText.trim()
+  const scope = ctx.activeKind
+  const matching = ctx.liveItems.filter(l => matchesQuery(l, query))
+  const hitSessions = ctx.hits.map(h => h.session_id)
+  const unlisted = matching.filter(l => !l.session_id || !hitSessions.includes(l.session_id))
+  const liveRows = (items, section) => items.map(l => liveRow(l, section, ctx))
+  const hitRows = (hits, section) => hits.map(h => hitRow(h, section, ctx))
+
+  if (scope === "live") return liveRows(matching, "")
+  if (scope !== "all") {
+    const live = unlisted.filter(l => scope === "agent" || l.agent === scope)
+    return liveRows(live, "").concat(hitRows(ctx.hits, ""))
   }
 
-  const hits = Array.isArray(ctx.rawHits) ? ctx.rawHits : []
-  const scoped = ctx.activeKind !== "all"
-  const isEmptyQuery = String(ctx.filterText || "").trim().length === 0
+  const pinned = query ? [] : ctx.liveItems.slice(0, 5)
+  const pinnedSessions = pinned.map(l => l.session_id).filter(Boolean)
+  const rest = ctx.hits.slice(query ? 1 : 0).filter(h => !pinnedSessions.includes(h.session_id))
+  const agents = rest.filter(h => isAgent(h.kind))
+  const clips = rest.filter(h => h.kind === "clip")
+  const folders = rest.filter(h => h.proto === "dir")
+  const files = rest.filter(h => h.proto === "file")
 
-  if (scoped) {
-    const rows = hits.map(function(h) { return enrichHit(h, "", ctx) })
-    if (ctx.activeKind === "agent" || isSpecificAgentKind(ctx.activeKind)) {
-      const seen = {}
-      for (let i = 0; i < rows.length; i++) {
-        if (rows[i].session_id) seen[rows[i].session_id] = true
-      }
-      const extra = []
-      for (let j = 0; j < liveItems.length; j++) {
-        const lv = liveItems[j]
-        if (lv.session_id && seen[lv.session_id]) continue
-        if (ctx.activeKind !== "agent" && lv.agent !== ctx.activeKind) continue
-        if (liveMatchesQuery(lv, ctx.filterText)) {
-          extra.push(liveItemToRow(lv, "", ctx.agentById, ctx.liveActive))
-        }
-      }
-      return extra.concat(rows)
-    }
-    return rows
+  if (!query) {
+    return liveRows(pinned, ctx.t("section.live")).concat(
+      hitRows(agents, ctx.t("section.recentAgents")), hitRows(clips, ctx.t("section.clip")),
+      hitRows(folders, ctx.t("section.folders")), hitRows(files, ctx.t("section.files")))
   }
-
-  const agents = []
-  const files = []
-  const folders = []
-  const clips = []
-
-  if (isEmptyQuery) {
-    const liveRows = []
-    const liveSessionSeen = {}
-    const maxPinned = Math.min(liveItems.length, 5)
-    for (let k = 0; k < maxPinned; k++) {
-      const lv = liveItems[k]
-      liveRows.push(liveItemToRow(lv, ctx.sectionLive, ctx.agentById, ctx.liveActive))
-      if (lv.session_id) liveSessionSeen[lv.session_id] = true
-    }
-
-    for (let i = 0; i < hits.length; i++) {
-      const h = hits[i]
-      const info = targetOf(h)
-      if (isSpecificAgentKind(h.kind) && info.id && liveSessionSeen[info.id]) continue
-      if (isSpecificAgentKind(h.kind)) agents.push(enrichHit(h, ctx.sectionRecentAgents || ctx.sectionAgents, ctx))
-      else if (h.kind === "clip") clips.push(enrichHit(h, ctx.sectionClip, ctx))
-      else if (info.proto === "dir") folders.push(enrichHit(h, ctx.sectionFolders, ctx))
-      else files.push(enrichHit(h, ctx.sectionFiles, ctx))
-    }
-    return liveRows.concat(agents).concat(clips).concat(folders).concat(files)
-  }
-
-  const hitSessionSeen = {}
-  for (let m = 0; m < hits.length; m++) {
-    const inf = targetOf(hits[m])
-    if (inf.id) hitSessionSeen[inf.id] = true
-  }
-  const matchingLive = []
-  for (let n = 0; n < liveItems.length; n++) {
-    const lv = liveItems[n]
-    if (lv.session_id && hitSessionSeen[lv.session_id]) continue
-    if (liveMatchesQuery(lv, ctx.filterText)) {
-      matchingLive.push(liveItemToRow(lv, ctx.sectionLive, ctx.agentById, ctx.liveActive))
-    }
-  }
-
-  if (hits.length === 0) return matchingLive
-
-  const top = [enrichHit(hits[0], ctx.sectionTop, ctx)]
-  for (let j = 1; j < hits.length; j++) {
-    const h = hits[j]
-    const info = targetOf(h)
-    if (isSpecificAgentKind(h.kind)) agents.push(enrichHit(h, ctx.sectionAgents, ctx))
-    else if (h.kind === "clip") clips.push(enrichHit(h, ctx.sectionClip, ctx))
-    else if (info.proto === "dir") folders.push(enrichHit(h, ctx.sectionFolders, ctx))
-    else files.push(enrichHit(h, ctx.sectionFiles, ctx))
-  }
-
-  // Order remaining result groups dynamically by each group's strongest hit score
-  // so file queries surface Files first, session queries surface Sessions first, etc.
-  const groups = [
-    { rows: agents, prio: 0 },
-    { rows: files,  prio: 1 },
-    { rows: folders, prio: 2 },
-    { rows: clips,  prio: 3 }
-  ].filter(function(g) { return g.rows.length > 0 })
-  groups.sort(function(a, b) {
-    const sa = Number(a.rows[0].score || 0)
-    const sb = Number(b.rows[0].score || 0)
-    if (sa !== sb) return sb - sa
-    return a.prio - b.prio
-  })
-
-  let ordered = top.concat(matchingLive)
-  for (let g = 0; g < groups.length; g++) {
-    ordered = ordered.concat(groups[g].rows)
-  }
-  return ordered
+  // Groups follow their strongest hit, so a file query lists Files first; ties keep this order.
+  const groups = [[agents, "agents"], [files, "files"], [folders, "folders"], [clips, "clip"]]
+    .filter(([hits]) => hits.length)
+    .sort(([a], [b]) => b[0].score - a[0].score)
+    .map(([hits, name]) => hitRows(hits, ctx.t("section." + name)))
+  return hitRows(ctx.hits.slice(0, 1), ctx.t("section.top"))
+    .concat(liveRows(unlisted, ctx.t("section.live")), ...groups)
 }
